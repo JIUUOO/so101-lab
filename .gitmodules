@@ -1,3 +1,6 @@
 [submodule "external/mujoco_menagerie"]
 	path = external/mujoco_menagerie
 	url = https://github.com/google-deepmind/mujoco_menagerie.git
+[submodule "external/SO-ARM100"]
+	path = external/SO-ARM100
+	url = https://github.com/TheRobotStudio/SO-ARM100.git
