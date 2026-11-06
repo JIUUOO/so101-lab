@@ -1,0 +1,21 @@
+[project]
+name = "so101-lab"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Jiwoo Min", email = "nninjiuuoo@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "lerobot[feetech,kinematics]==0.7.0",
+    "mujoco>=3.17.0",
+    "numpy>=2.0,<2.3",
+]
+
+[project.scripts]
+so101-lab = "so101_lab:main"
+
+[build-system]
+requires = ["uv_build>=0.12.19,<0.13.0"]
+build-backend = "uv_build"
