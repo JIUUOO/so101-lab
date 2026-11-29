@@ -25,3 +25,11 @@
 - Do not repeat information that is already clear from the subject or staged diff.
 
 - Do not mention AI, agents, prompts, or automated generation in commit messages.
+
+## Implementation style
+
+- Prefer official robot models and LeRobot/MuJoCo APIs. Keep upstream files unchanged.
+- Put standalone commands in `tools/`. Keep sim and real controls consistent, with simulation as the default.
+- Prefer the smallest readable implementation. Use descriptive names, explicit units, and English comments where the reason is not obvious.
+- Add abstractions, logging, configuration files, and tests only when the task calls for them.
+- Leave commits and pushes to the user unless explicitly requested.
