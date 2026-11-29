@@ -2,6 +2,9 @@
 import atexit
 import base64
 import sys
+import os
+import signal
+import subprocess
 import time
 from functools import partial
 from io import BytesIO
@@ -21,6 +24,7 @@ from serial.tools import list_ports
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV_FILE = ROOT / ".env"
+CALIBRATION_DIR = ROOT / "calibration"
 SCENE = ROOT / "external/mujoco_menagerie/robotstudio_so101/scene.xml"
 NAMES = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
 PREVIEW_WIDTH = 840
@@ -84,6 +88,8 @@ def preview_image(trail=()):
 
 def connect(mode, port, robot_id):
     global robot, connection
+    if calibration_process is not None and calibration_process.poll() is None:
+        raise gr.Error("Finish or cancel calibration before connecting.")
     if mode == "Real" and not (port or "").strip():
         raise gr.Error("Select a serial port under Real hardware. Use Refresh ports if needed.")
 
@@ -92,7 +98,8 @@ def connect(mode, port, robot_id):
         from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
         robot = SO101Follower(SO101FollowerConfig(
-            port=port, id=robot_id, use_degrees=True, max_relative_target=3.0))
+            port=port, id=robot_id, use_degrees=True, max_relative_target=3.0,
+            calibration_dir=CALIBRATION_DIR if robot_id == "oscar" else None))
         try:
             robot.connect(calibrate=False)
             if not robot.is_calibrated:
@@ -174,6 +181,96 @@ def mac_cameras():
     ]
     devices.sort(key=lambda device: device.uniqueID())
     return [(device.localizedName().strip(), f"av:{device.uniqueID()}") for device in devices]
+
+
+def find_port(before):
+    unplugged = set(before) - {port.device for port in list_ports.comports()}
+    if len(unplugged) != 1:
+        raise gr.Error("Unplug only the arm USB cable and check again.")
+    port = unplugged.pop()
+    remember("SO101_PORT", port)
+    return ports(port), "Port selected. Reconnect the arm USB cable."
+
+
+calibration_process = None
+calibration_terminal = None
+calibration_log = ""
+
+
+def close_calibration():
+    global calibration_terminal
+    if calibration_terminal is not None:
+        os.close(calibration_terminal)
+        calibration_terminal = None
+
+
+def start_calibration(port, robot_id):
+    import pty
+
+    global calibration_process, calibration_terminal, calibration_log
+    if not port or not robot_id:
+        raise gr.Error("Select a serial port and enter a Calibration ID.")
+    if calibration_process is not None and calibration_process.poll() is None:
+        raise gr.Error("Calibration is already running.")
+    disconnect()
+    close_calibration()
+    command = [
+        str(Path(sys.executable).parent / "lerobot-calibrate"),
+        "--robot.type=so101_follower",
+        f"--robot.port={port}",
+        f"--robot.id={robot_id}",
+    ]
+    if robot_id == "oscar":
+        command.append(f"--robot.calibration_dir={CALIBRATION_DIR}")
+
+    # LeRobot reads Enter from a terminal while recording joint ranges.
+    terminal, slave = pty.openpty()
+    try:
+        calibration_process = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave)
+    except OSError:
+        os.close(terminal)
+        raise
+    finally:
+        os.close(slave)
+    calibration_terminal = terminal
+    os.set_blocking(terminal, False)
+    calibration_log = ""
+    return "Starting calibration…", gr.update(active=True)
+
+
+def poll_calibration():
+    global calibration_log
+    if calibration_terminal is None:
+        return gr.skip(), gr.update(active=False)
+    while True:
+        try:
+            chunk = os.read(calibration_terminal, 8192)
+        except BlockingIOError:
+            break
+        except OSError:
+            break
+        if not chunk:
+            break
+        calibration_log = (calibration_log + chunk.decode(errors="replace"))[-10000:]
+    exit_code = calibration_process.poll()
+    if exit_code is not None:
+        close_calibration()
+        status = "Calibration saved." if exit_code == 0 else f"Calibration ended (exit {exit_code})."
+        return calibration_log + "\n" + status, gr.update(active=False)
+    return calibration_log, gr.skip()
+
+
+def advance_calibration():
+    if calibration_terminal is not None and calibration_process.poll() is None:
+        os.write(calibration_terminal, b"\n")
+
+
+def cancel_calibration():
+    if calibration_process is not None and calibration_process.poll() is None:
+        calibration_process.send_signal(signal.SIGINT)
+
+
+atexit.register(cancel_calibration)
 
 
 def camera_options(available, selected):
@@ -344,7 +441,17 @@ with gr.Blocks(title="SO-101 Lab") as app:
     with gr.Accordion("Real hardware", open=False):
         port = gr.Dropdown(label="Serial port", allow_custom_value=True)
         refresh_ports = gr.Button("Refresh ports")
-        robot_id = gr.Textbox(label="Calibration ID", value="my_so101")
+        robot_id = gr.Textbox(label="Calibration ID", value="oscar")
+        with gr.Accordion("Find port and calibrate", open=False):
+            saved_ports = gr.State([])
+            remember_ports = gr.Button("1. Start port detection")
+            check_port = gr.Button("2. Check after unplugging USB")
+            port_hint = gr.Textbox(interactive=False, label="Port detection")
+            calibrate = gr.Button("Start calibration")
+            calibration_output = gr.Textbox(label="LeRobot calibration", lines=8, interactive=False)
+            advance = gr.Button("Enter / continue")
+            cancel = gr.Button("Cancel calibration")
+            calibration_timer = gr.Timer(0.5, active=False)
     with gr.Row():
         start = gr.Button("Connect / switch")
         stop = gr.Button("Disconnect")
@@ -422,13 +529,23 @@ with gr.Blocks(title="SO-101 Lab") as app:
         return (
             target if target in ("Sim", "Real") else "Sim",
             ports(settings.get("SO101_PORT")),
-            settings.get("SO101_ROBOT_ID", "my_so101"),
+            settings.get("SO101_ROBOT_ID", "oscar"),
             scan_cameras(source) if sys.platform == "darwin" else camera_options([], source),
             settings.get("SO101_PROMPT", "Describe what the wrist camera sees."),
             *saved_angles(settings),
         )
 
     app.load(restore_settings, outputs=[mode, port, robot_id, camera_source, prompt, *sliders])
+    remember_ports.click(
+        lambda: ([port.device for port in list_ports.comports()], "Unplug the arm USB cable, then click Check."),
+        outputs=[saved_ports, port_hint], **queue,
+    )
+    check_port.click(find_port, saved_ports, [port, port_hint], **queue)
+    calibrate.click(start_calibration, [port, robot_id], [calibration_output, calibration_timer], **queue)
+    calibration_timer.tick(poll_calibration, outputs=[calibration_output, calibration_timer],
+                           show_progress="hidden", **queue)
+    advance.click(advance_calibration, **queue)
+    cancel.click(cancel_calibration, **queue)
     refresh_ports.click(ports, port, port)
     refresh_cameras.click(scan_cameras, camera_source, camera_source, **queue).success(
         update_live_camera, camera_source, [camera_timer, live_wrist], show_progress="hidden"

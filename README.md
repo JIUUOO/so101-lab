@@ -44,7 +44,7 @@
 ## Usage
 
 1. Open the localhost URL printed in the terminal.
-2. Select **Sim** or **Real**, then click **Connect / switch**. For **Real**, choose a serial port and enter the LeRobot calibration ID first. Use **Refresh ports** after plugging in the arm.
+2. Select **Sim** or **Real**, then click **Connect / switch**. For **Real**, choose a serial port and enter the LeRobot calibration ID first. The default ID, `oscar`, loads `calibration/oscar.json` from this repository. Use **Refresh ports** after plugging in the arm.
 3. Adjust the six joint sliders and click **Apply pose**. In **Sim**, the preview animates the move and traces the gripper path in cyan.
 4. Select your physical camera by name to start **Live wrist camera**. Click **Capture wrist image** to freeze a separate snapshot for Gemini. Use **Refresh cameras** after plugging one in. You can use a physical camera while running Sim or before connecting the arm.
 5. To analyze the snapshot, save your API key under **Gemini settings**, edit the prompt, then click **Send snapshot and prompt to Gemini**. The response appears under **Result**.
@@ -58,3 +58,10 @@ Target, serial port, calibration ID, camera, joint angles, and prompt are saved 
 2. The dashboard reuses the key on future launches. Save a new key to replace it.
 
 The key is stored locally in `.env`, which Git ignores.
+
+## Find the arm port and calibrate
+
+1. In **Real hardware → Find port and calibrate**, click **Start port detection** while the arm USB cable is connected.
+2. Unplug only the arm USB cable and click **Check after unplugging USB**. Reconnect the cable once the dashboard selects the port.
+3. Enter your **Calibration ID**, support the arm, then click **Start calibration**. Follow the LeRobot prompts and use **Enter / continue** whenever they ask for Enter.
+4. When calibration finishes, use the same port and ID to connect. The `oscar` ID uses `calibration/oscar.json`. Follow LeRobot's prompt to redo or reuse an existing calibration.
