@@ -1,20 +1,26 @@
 """Local, single-operator SO-101 dashboard. Run with uv run python tools/dashboard.py."""
 import atexit
 import base64
-from io import BytesIO
+import sys
 import time
+from functools import partial
+from io import BytesIO
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 import cv2
 import gradio as gr
 import mujoco
 import numpy as np
+from dotenv import dotenv_values, set_key
 
 from google import genai
 from google.genai import types
+from serial.tools import list_ports
 
 ROOT = Path(__file__).resolve().parents[1]
+ENV_FILE = ROOT / ".env"
 SCENE = ROOT / "external/mujoco_menagerie/robotstudio_so101/scene.xml"
 NAMES = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
 PREVIEW_WIDTH = 840
@@ -29,6 +35,7 @@ slider_limits = np.column_stack((np.ceil(limits[:, 0] * 10),
                                  np.floor(limits[:, 1] * 10))) / 10
 robot = None
 connection = None
+env_lock = Lock()
 
 
 def disconnect():
@@ -77,6 +84,9 @@ def preview_image(trail=()):
 
 def connect(mode, port, robot_id):
     global robot, connection
+    if mode == "Real" and not (port or "").strip():
+        raise gr.Error("Select a serial port under Real hardware. Use Refresh ports if needed.")
+
     disconnect()
     if mode == "Real":
         from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
@@ -91,12 +101,12 @@ def connect(mode, port, robot_id):
         except Exception:
             disconnect()
             raise
+        angles = np.clip(np.round(angles, 1), *slider_limits.T).tolist()
     else:
-        angles = np.rad2deg(data.qpos[indices])
+        angles = [gr.skip()] * len(NAMES)
     preview = preview_image() if mode == "Sim" else ""
-    angles = np.clip(np.round(angles, 1), *slider_limits.T)
     connection = uuid4().hex
-    return connection, mode, *angles.tolist(), preview, None, ""
+    return connection, mode, *angles, preview, None, ""
 
 
 def check_connection(token, mode):
@@ -147,18 +157,155 @@ def apply_pose(token, mode, *angles):
     raise gr.Error("The arm did not reach the requested pose.")
 
 
-def capture(token, mode, index):
-    check_connection(token, mode)
-    if robot is None:
-        return render("wrist_cam")
-    camera = cv2.VideoCapture(int(index))
-    try:
-        ok, image = camera.read()
+def ports(selected):
+    choices = sorted(port.device for port in list_ports.comports())
+    if selected and selected not in choices:
+        choices.insert(0, selected)
+    return gr.update(choices=choices, value=selected or None)
+
+
+def mac_cameras():
+    from AVFoundation import AVCaptureDevice, AVMediaTypeMuxed, AVMediaTypeVideo
+
+    # OpenCV's AVFoundation backend indexes video and muxed devices by unique ID.
+    devices = [
+        *AVCaptureDevice.devicesWithMediaType_(AVMediaTypeVideo),
+        *AVCaptureDevice.devicesWithMediaType_(AVMediaTypeMuxed),
+    ]
+    devices.sort(key=lambda device: device.uniqueID())
+    return [(device.localizedName().strip(), f"av:{device.uniqueID()}") for device in devices]
+
+
+def camera_options(available, selected):
+    choices = [("Simulated wrist camera", "Sim"), *available]
+    if selected and selected not in [value for _, value in choices]:
+        label = f"Camera {selected} (saved)" if selected.isdecimal() else "Saved camera (unavailable)"
+        choices.append((label, selected))
+    return gr.update(choices=choices, value=selected or "Sim")
+
+
+def scan_cameras(selected):
+    if sys.platform == "darwin":
+        available = mac_cameras()
+        if selected and selected.isdecimal() and int(selected) < len(available):
+            selected = available[int(selected)][1]
+        return camera_options(available, selected)
+
+    # Other platforms use the OpenCV device index.
+    candidates = set(range(6))
+    if selected and selected.isdecimal():
+        candidates.add(int(selected))
+
+    available = []
+    for index in sorted(candidates):
+        camera = cv2.VideoCapture(index)
+        try:
+            if camera.isOpened():
+                available.append((f"Camera {index}", str(index)))
+        finally:
+            camera.release()
+    return camera_options(available, selected)
+
+
+camera_lock = Lock()
+live_camera = None
+live_source = None
+
+
+def close_camera():
+    global live_camera, live_source
+    if live_camera is not None:
+        live_camera.release()
+    live_camera = live_source = None
+
+
+def stop_camera():
+    with camera_lock:
+        close_camera()
+
+
+atexit.register(stop_camera)
+
+
+def open_camera(source):
+    if sys.platform == "darwin" and source.startswith("av:"):
+        for index, (_, device_id) in enumerate(mac_cameras()):
+            if device_id == source:
+                camera = cv2.VideoCapture(index, cv2.CAP_AVFOUNDATION)
+                break
+        else:
+            raise gr.Error("This camera is disconnected. Refresh the camera list.")
+    else:
+        camera = cv2.VideoCapture(int(source))
+    return camera
+
+
+def camera_frame(source):
+    global live_camera, live_source
+    with camera_lock:
+        if source != live_source or live_camera is None:
+            close_camera()
+            live_camera = open_camera(source)
+            live_source = source
+        ok, image = live_camera.read()
         if not ok:
-            raise gr.Error("Could not read the wrist camera.")
+            close_camera()
+            raise gr.Error("Could not read the selected camera. Refresh the camera list.")
         return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    finally:
-        camera.release()
+
+
+def capture(source):
+    if source == "Sim":
+        return render("wrist_cam")
+    if not source:
+        raise gr.Error("Select a camera first.")
+    return camera_frame(source)
+
+
+def update_live_camera(source):
+    stop_camera()
+    return gr.update(active=bool(source and source != "Sim")), None
+
+
+def live_frame(source):
+    if not source or source == "Sim":
+        return gr.skip(), gr.update(active=False)
+    try:
+        return camera_frame(source), gr.skip()
+    except (gr.Error, cv2.error):
+        stop_camera()
+        gr.Warning("Live camera stopped. Click Refresh cameras to retry.")
+        return gr.skip(), gr.update(active=False)
+
+
+def remember(name, value):
+    with env_lock:
+        ENV_FILE.touch(mode=0o600, exist_ok=True)
+        ENV_FILE.chmod(0o600)
+        set_key(ENV_FILE, name, "" if value is None else str(value))
+
+
+def saved_settings():
+    return dotenv_values(ENV_FILE, interpolate=False)
+
+
+def saved_angles(settings):
+    angles = []
+    for name, (low, high) in zip(NAMES, slider_limits):
+        try:
+            angle = float(settings.get(f"SO101_{name.upper()}_DEG") or 0)
+        except ValueError:
+            angle = 0
+        angles.append(float(np.clip(angle, low, high)) if np.isfinite(angle) else 0)
+    return angles
+
+
+def save_gemini_key(key):
+    key = key.strip()
+    if not key or any(character.isspace() for character in key):
+        raise gr.Error("Enter a valid Gemini API key.")
+    remember("GEMINI_API_KEY", key)
+    return "", "Saved locally."
 
 
 def analyze(image, prompt):
@@ -167,7 +314,8 @@ def analyze(image, prompt):
     buffer = BytesIO()
     image.save(buffer, format="PNG")
     photo = types.Part.from_bytes(data=buffer.getvalue(), mime_type="image/png")
-    with genai.Client() as client:
+    key = saved_settings().get("GEMINI_API_KEY")
+    with genai.Client(api_key=key) as client:
         response = client.models.generate_content(
             model="gemini-3.1-flash-lite",
             contents=[photo, prompt],
@@ -194,9 +342,9 @@ with gr.Blocks(title="SO-101 Lab") as app:
         mode = gr.Radio(["Sim", "Real"], value="Sim", label="Target")
         status = gr.Textbox(label="Connected to", value="Disconnected", interactive=False)
     with gr.Accordion("Real hardware", open=False):
-        port = gr.Textbox(label="Serial port")
+        port = gr.Dropdown(label="Serial port", allow_custom_value=True)
+        refresh_ports = gr.Button("Refresh ports")
         robot_id = gr.Textbox(label="Calibration ID", value="my_so101")
-        camera_id = gr.Number(label="Wrist camera index", value=0, precision=0)
     with gr.Row():
         start = gr.Button("Connect / switch")
         stop = gr.Button("Disconnect")
@@ -207,6 +355,7 @@ with gr.Blocks(title="SO-101 Lab") as app:
                 sliders.append(gr.Slider(float(low), float(high), step=0.1,
                                          value=0, label=name + " (°)"))
             apply = gr.Button("Apply pose")
+            restore_pose = gr.Button("Restore saved angles")
         preview = gr.HTML(
             elem_id="simulation-preview",
             html_template=(
@@ -238,8 +387,17 @@ with gr.Blocks(title="SO-101 Lab") as app:
                 drawFrame();
             """,
         )
+    with gr.Row():
+        camera_source = gr.Dropdown(label="Wrist camera", choices=[("Simulated wrist camera", "Sim")], value="Sim")
+        refresh_cameras = gr.Button("Refresh cameras")
+    live_wrist = gr.Image(label="Live wrist camera", interactive=False, streaming=True)
+    camera_timer = gr.Timer(0.1, active=False)
     wrist = gr.Image(label="Wrist snapshot", type="pil", interactive=False)
     snap = gr.Button("Capture wrist image")
+    with gr.Accordion("Gemini settings", open=False):
+        gemini_key = gr.Textbox(label="Gemini API key", type="password")
+        save_key = gr.Button("Save API key")
+        key_status = gr.Textbox(label="Status", interactive=False)
     prompt = gr.Textbox(label="Prompt", value="Describe what the wrist camera sees.")
     run = gr.Button("Send snapshot and prompt to Gemini")
     result = gr.Textbox(label="Result", interactive=False)
@@ -250,12 +408,55 @@ with gr.Blocks(title="SO-101 Lab") as app:
     start.click(connect, [mode, port, robot_id], outputs, **queue)
     def clear_connection():
         disconnect()
-        return None, "Disconnected", *([0] * 6), "", None, ""
+        return None, "Disconnected", *([gr.skip()] * len(NAMES)), "", None, ""
+
+    def select_target(target):
+        cleared = clear_connection()
+        remember("SO101_TARGET", target)
+        return cleared
+
+    def restore_settings():
+        settings = saved_settings()
+        target = settings.get("SO101_TARGET")
+        source = settings.get("SO101_CAMERA") or "Sim"
+        return (
+            target if target in ("Sim", "Real") else "Sim",
+            ports(settings.get("SO101_PORT")),
+            settings.get("SO101_ROBOT_ID", "my_so101"),
+            scan_cameras(source) if sys.platform == "darwin" else camera_options([], source),
+            settings.get("SO101_PROMPT", "Describe what the wrist camera sees."),
+            *saved_angles(settings),
+        )
+
+    app.load(restore_settings, outputs=[mode, port, robot_id, camera_source, prompt, *sliders])
+    refresh_ports.click(ports, port, port)
+    refresh_cameras.click(scan_cameras, camera_source, camera_source, **queue).success(
+        update_live_camera, camera_source, [camera_timer, live_wrist], show_progress="hidden"
+    )
+    restore_pose.click(lambda: saved_angles(saved_settings()), outputs=sliders, **queue)
+
+    # Save user edits only. Reading the arm on connect can update the sliders.
+    for component, name in (
+        (port, "SO101_PORT"), (robot_id, "SO101_ROBOT_ID"),
+        (camera_source, "SO101_CAMERA"), (prompt, "SO101_PROMPT"),
+    ):
+        component.input(partial(remember, name), component,
+                        trigger_mode="always_last", show_progress="hidden", api_visibility="private")
+    for slider, name in zip(sliders, NAMES):
+        slider.input(partial(remember, f"SO101_{name.upper()}_DEG"), slider,
+                     trigger_mode="always_last", show_progress="hidden", api_visibility="private")
+
 
     stop.click(clear_connection, outputs=outputs, **queue)
-    mode.input(clear_connection, outputs=outputs, **queue)
+    mode.input(select_target, mode, outputs=outputs, **queue)
     apply.click(apply_pose, [token, mode, *sliders], preview, show_progress="hidden", **queue)
-    snap.click(capture, [token, mode, camera_id], wrist, **queue)
+    camera_source.change(update_live_camera, camera_source, [camera_timer, live_wrist],
+                         show_progress="hidden")
+    camera_timer.tick(live_frame, camera_source, [live_wrist, camera_timer], show_progress="hidden")
+    app.unload(stop_camera)
+    snap.click(capture, camera_source, wrist, **queue)
+    save_key.click(save_gemini_key, gemini_key, [gemini_key, key_status],
+                   api_visibility="private")
     run.click(analyze, [wrist, prompt], result)
 
 if __name__ == "__main__":

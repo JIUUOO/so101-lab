@@ -44,8 +44,17 @@
 ## Usage
 
 1. Open the localhost URL printed in the terminal.
-2. Select **Sim** or **Real**, then click **Connect / switch**. For **Real**, enter the serial port and LeRobot calibration ID first.
+2. Select **Sim** or **Real**, then click **Connect / switch**. For **Real**, choose a serial port and enter the LeRobot calibration ID first. Use **Refresh ports** after plugging in the arm.
 3. Adjust the six joint sliders and click **Apply pose**. In **Sim**, the preview animates the move and traces the gripper path in cyan.
-4. Click **Capture wrist image** to take a snapshot. In **Real**, select the wrist camera index first.
-5. To analyze the snapshot, set `GEMINI_API_KEY` before starting the dashboard, edit the prompt, then click **Send snapshot and prompt to Gemini**. The response appears under **Result**.
+4. Select your physical camera by name to start **Live wrist camera**. Click **Capture wrist image** to freeze a separate snapshot for Gemini. Use **Refresh cameras** after plugging one in. You can use a physical camera while running Sim or before connecting the arm.
+5. To analyze the snapshot, save your API key under **Gemini settings**, edit the prompt, then click **Send snapshot and prompt to Gemini**. The response appears under **Result**.
 6. Click **Disconnect** when finished. Disconnecting the real arm releases motor torque.
+
+Target, serial port, calibration ID, camera, joint angles, and prompt are saved in `.env` when edited and restored when the page opens. Use **Restore saved angles** to recall your target after connecting to a real arm, which initially shows its measured angles.
+
+## Gemini key (optional)
+
+1. Open **Gemini settings**, enter your API key, and click **Save API key**.
+2. The dashboard reuses the key on future launches. Save a new key to replace it.
+
+The key is stored locally in `.env`, which Git ignores.
