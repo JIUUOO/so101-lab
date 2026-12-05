@@ -65,3 +65,9 @@ The key is stored locally in `.env`, which Git ignores.
 2. Unplug only the arm USB cable and click **Check after unplugging USB**. Reconnect the cable once the dashboard selects the port.
 3. Enter your **Calibration ID**, support the arm, then click **Start calibration**. Follow the LeRobot prompts and use **Enter / continue** whenever they ask for Enter.
 4. When calibration finishes, use the same port and ID to connect. The `oscar` ID uses `calibration/oscar.json`. Follow LeRobot's prompt to redo or reuse an existing calibration.
+
+## Update the dashboard
+
+1. Open **Repository update** and click **Pull latest changes**.
+2. If tracked changes block the update, review the listed files. Check **Discard tracked changes** and click **Pull latest changes** again to set those edits aside in a Git stash.
+3. After a successful update, stop the dashboard and restart it with `uv run --locked python tools/dashboard.py`. If the lockfile changed, `uv` syncs the dependencies on launch.

@@ -183,6 +183,47 @@ def mac_cameras():
     return [(device.localizedName().strip(), f"av:{device.uniqueID()}") for device in devices]
 
 
+def update_repository(discard):
+    if robot is not None or (calibration_process is not None and calibration_process.poll() is None):
+        return "Disconnect the arm and finish calibration before updating.", False
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=ROOT, check=True, capture_output=True, text=True,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=40,
+        ).stdout.strip()
+
+    try:
+        changes = git("status", "--short", "--untracked-files=no", "--ignore-submodules=dirty")
+        if changes and not discard:
+            return f"Tracked changes:\n{changes}\n\nCheck Discard tracked changes, then click Pull again.", False
+
+        git("rev-parse", "--verify", "@{upstream}")
+        git("fetch")
+        current = git("rev-parse", "HEAD")
+        upstream = git("rev-parse", "@{upstream}")
+        base = git("merge-base", current, upstream)
+        if base == upstream:
+            return "Already up to date. Local changes and commits were kept.", False
+        if base != current:
+            return "Local and remote commits have diverged. Resolve them in Git before updating.", False
+
+        if changes:
+            # Keep a recovery copy in Git in case the update cannot finish.
+            backup = git("stash", "push", "-m", "Before SO-101 dashboard update")
+        else:
+            backup = ""
+        git("merge", "--ff-only", "--no-overwrite-ignore", upstream)
+        message = f"Updated to {upstream[:8]}. Restart the dashboard to load the update."
+        if backup:
+            message += "\nPrevious tracked changes are available in git stash."
+        return message, False
+    except subprocess.TimeoutExpired:
+        return "Git update timed out. Check your connection and try again.", False
+    except subprocess.CalledProcessError as error:
+        return f"Git update stopped:\n{error.stderr.strip() or error.stdout.strip()}", False
+
+
 def find_port(before):
     unplugged = set(before) - {port.device for port in list_ports.comports()}
     if len(unplugged) != 1:
@@ -434,6 +475,10 @@ PREVIEW_CSS = """
 mujoco.mj_forward(model, data)
 with gr.Blocks(title="SO-101 Lab") as app:
     gr.Markdown("# SO-101 Lab")
+    with gr.Accordion("Repository update", open=False):
+        discard_changes = gr.Checkbox(label="Discard tracked changes (keep a Git stash backup)")
+        pull = gr.Button("Pull latest changes")
+        update_status = gr.Textbox(label="Update status", interactive=False, lines=4)
     token = gr.State()
     with gr.Row():
         mode = gr.Radio(["Sim", "Real"], value="Sim", label="Target")
@@ -511,6 +556,8 @@ with gr.Blocks(title="SO-101 Lab") as app:
 
     # Serialize hardware events and reject commands left over from an old connection.
     queue = dict(concurrency_id="arm", concurrency_limit=1)
+    pull.click(update_repository, discard_changes, [update_status, discard_changes],
+               api_visibility="private", **queue)
     outputs = [token, status, *sliders, preview, wrist, result]
     start.click(connect, [mode, port, robot_id], outputs, **queue)
     def clear_connection():
