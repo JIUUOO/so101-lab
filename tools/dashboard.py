@@ -6,10 +6,12 @@ import os
 import signal
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from threading import Lock
+from queue import Empty, SimpleQueue
+from threading import Event, Lock
 from uuid import uuid4
 
 import cv2
@@ -27,12 +29,18 @@ ENV_FILE = ROOT / ".env"
 CALIBRATION_DIR = ROOT / "calibration"
 SCENE = ROOT / "external/mujoco_menagerie/robotstudio_so101/scene.xml"
 NAMES = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
+JOINT_LABELS = ("Base", "Shoulder", "Elbow", "Wrist pitch", "Wrist roll", "Gripper")
 PREVIEW_WIDTH = 840
 PREVIEW_HEIGHT = 630
 model = mujoco.MjModel.from_xml_path(str(SCENE))
 model.vis.global_.offwidth = max(model.vis.global_.offwidth, PREVIEW_WIDTH)
 model.vis.global_.offheight = max(model.vis.global_.offheight, PREVIEW_HEIGHT)
 data = mujoco.MjData(model)
+real_data = mujoco.MjData(model)
+preview_data = mujoco.MjData(model)
+ghost_options = mujoco.MjvOption()
+ghost_options.geomgroup[:] = [1, 1, 1, 0, 0, 0]
+ghost_perturb = mujoco.MjvPerturb()
 indices = [model.joint(name).qposadr[0] for name in NAMES]
 limits = np.rad2deg([model.joint(name).range for name in NAMES])
 slider_limits = np.column_stack((np.ceil(limits[:, 0] * 10),
@@ -61,32 +69,71 @@ def measured_pose():
     return angles
 
 
-def render(camera=-1, trail=(), width=320, height=240):
+def pose_data():
+    return real_data if robot is not None else data
+
+
+def set_pose(state, radians):
+    state.qpos[indices] = radians
+    mujoco.mj_forward(model, state)
+
+
+def joint_path(start, target):
+    progress = np.linspace(0, 1, 25)[:, None]
+    blend = 3 * progress**2 - 2 * progress**3
+    return start + (target - start) * blend
+
+
+def planned_trail(path):
+    points = []
+    for angles in path:
+        set_pose(preview_data, angles)
+        points.append(preview_data.site("gripperframe").xpos.copy())
+    return points
+
+
+def add_trail(scene, points, color, width):
+    for start, end in zip(points, points[1:]):
+        if np.linalg.norm(end - start) < 1e-6 or scene.ngeom == scene.maxgeom:
+            continue
+        line = scene.geoms[scene.ngeom]
+        mujoco.mjv_initGeom(
+            line, mujoco.mjtGeom.mjGEOM_LINE,
+            np.zeros(3), np.zeros(3), np.eye(3).ravel(),
+            np.array(color, dtype=np.float32),
+        )
+        mujoco.mjv_connector(line, mujoco.mjtGeom.mjGEOM_LINE, width, start, end)
+        scene.ngeom += 1
+
+
+def render(camera=-1, trail=(), width=320, height=240, target=None, plan=()):
     with mujoco.Renderer(model, width=width, height=height) as renderer:
-        renderer.update_scene(data, camera=camera)
+        renderer.update_scene(pose_data(), camera=camera)
         scene = renderer.scene
-        for start, end in zip(trail, trail[1:]):
-            if np.linalg.norm(end - start) < 1e-6:
-                continue
-            line = scene.geoms[scene.ngeom]
-            mujoco.mjv_initGeom(
-                line, mujoco.mjtGeom.mjGEOM_LINE,
-                np.zeros(3), np.zeros(3), np.eye(3).ravel(),
-                np.array([0.0, 0.85, 1.0, 1.0], dtype=np.float32),
-            )
-            mujoco.mjv_connector(line, mujoco.mjtGeom.mjGEOM_LINE, 3, start, end)
-            scene.ngeom += 1
+        if target is not None:
+            set_pose(preview_data, target)
+            first_ghost = scene.ngeom
+            # Add only moving geometry so the floor and fixed base are drawn once.
+            mujoco.mjv_addGeoms(model, preview_data, ghost_options, ghost_perturb,
+                               mujoco.mjtCatBit.mjCAT_DYNAMIC, scene)
+            for index in range(first_ghost, scene.ngeom):
+                geom = scene.geoms[index]
+                geom.rgba[:] = (0.4, 0.65, 1.0, 0.3)
+                geom.transparent = 1
+        add_trail(scene, plan, (0.55, 0.55, 0.55, 1), 2)
+        add_trail(scene, trail, (0, 0.85, 1, 1), 3)
         return renderer.render().copy()
 
 
-def preview_image(trail=()):
-    image = render(trail=trail, width=PREVIEW_WIDTH, height=PREVIEW_HEIGHT)
+def preview_image(trail=(), target=None, plan=()):
+    image = render(trail=trail, width=PREVIEW_WIDTH, height=PREVIEW_HEIGHT,
+                   target=target, plan=plan)
     frame = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
     _, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
     return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
 
 
-def connect(mode, port, robot_id, source="Sim"):
+def connect(mode, port, robot_id, source="Sim", *requested_angles):
     global robot, connection
     if calibration_process is not None and calibration_process.poll() is None:
         raise gr.Error("Finish or cancel calibration before connecting.")
@@ -105,16 +152,18 @@ def connect(mode, port, robot_id, source="Sim"):
             if not robot.is_calibrated:
                 raise gr.Error("Calibrate this arm with LeRobot first.")
             angles = measured_pose()
+            set_pose(real_data, np.deg2rad(angles))
         except Exception:
             disconnect()
             raise
         angles = np.clip(np.round(angles, 1), *slider_limits.T).tolist()
+        preview = preview_target(*angles)
     else:
         angles = [gr.skip()] * len(NAMES)
-    preview = preview_image() if mode == "Sim" else ""
+        preview = preview_target(*requested_angles) if requested_angles else preview_image()
     connection = uuid4().hex
     wrist_frame = render("wrist_cam") if source == "Sim" else gr.skip()
-    return connection, mode, *angles, preview, None, "", wrist_frame
+    return connection, mode, *angles, preview, None, "", wrist_frame, gr.update(active=mode == "Real")
 
 
 def check_connection(token, mode):
@@ -124,46 +173,95 @@ def check_connection(token, mode):
         raise gr.Error("This session is disconnected. Click Connect / switch, then retry.")
 
 
+def preview_target(*angles):
+    target = np.deg2rad(angles)
+    path = joint_path(pose_data().qpos[indices], target)
+    return preview_image(target=target, plan=planned_trail(path))
+
+
+def refresh_real_pose(token, mode, source, *angles):
+    if mode != "Real" or not token or token != connection or robot is None:
+        return gr.skip(), gr.skip(), gr.skip()
+    try:
+        observed = np.deg2rad(measured_pose())
+    except (OSError, RuntimeError) as error:
+        gr.Warning(f"Live pose update stopped. Reconnect the arm to retry. {error}")
+        return gr.skip(), gr.skip(), gr.update(active=False)
+    if np.max(np.abs(observed - real_data.qpos[indices])) < np.deg2rad(0.2):
+        return gr.skip(), gr.skip(), gr.skip()
+    set_pose(real_data, observed)
+    wrist_frame = render("wrist_cam") if source == "Sim" else gr.skip()
+    return preview_target(*angles), wrist_frame, gr.skip()
+
+
+def drive_real(path, samples, stop):
+    # Serial commands run independently of OpenGL rendering and browser delivery.
+    target = np.rad2deg(path[-1])
+    started = time.monotonic()
+    while not stop.is_set():
+        elapsed = time.monotonic() - started
+        progress = min(elapsed / 2, 1)
+        blend = 3 * progress**2 - 2 * progress**3
+        command = np.rad2deg(path[0] + (path[-1] - path[0]) * blend)
+        command[-1] = np.interp(command[-1], limits[-1], [0, 100])
+        action = dict(zip((name + ".pos" for name in NAMES), command.tolist()))
+        robot.send_action(action)
+        observed = measured_pose()
+        samples.put(np.deg2rad(observed))
+        if progress == 1 and np.max(np.abs(observed - target)) < 3:
+            return
+        if elapsed >= 12:
+            raise gr.Error("The arm did not reach the requested pose.")
+        stop.wait(max(0, started + elapsed + 1 / 30 - time.monotonic()))
+
+
 def apply_pose(token, mode, source, *angles):
     check_connection(token, mode)
     angles = np.asarray(angles, dtype=float)
     if not np.all((angles >= slider_limits[:, 0]) & (angles <= slider_limits[:, 1])):
         raise gr.Error("Set all six angles within the slider limits.")
+    state = pose_data()
+    if robot is not None:
+        set_pose(state, np.deg2rad(measured_pose()))
+    target = np.deg2rad(angles)
+    path = joint_path(state.qpos[indices], target)
+    plan = planned_trail(path)
+    trail = [state.site("gripperframe").xpos.copy()]
+
+    def frame():
+        wrist_frame = render("wrist_cam") if source == "Sim" else gr.skip()
+        return preview_image(trail, target, plan), wrist_frame
+
     if robot is None:
-        initial = data.qpos[indices].copy()
-        displacement = np.deg2rad(angles) - initial
-        trail = [data.site("gripperframe").xpos.copy()]
-
-        # Ease in and out, starting from the last displayed pose.
         started = time.monotonic()
-        for frame, progress in enumerate(np.linspace(0, 1, 25)[1:], start=1):
-            # Count rendering and delivery time toward the playback interval.
-            remaining = started + frame / 12 - time.monotonic()
-            if remaining > 0:
-                time.sleep(remaining)
-            blend = 3 * progress**2 - 2 * progress**3
-            data.qpos[indices] = initial + displacement * blend
-            mujoco.mj_forward(model, data)
-            trail.append(data.site("gripperframe").xpos.copy())
-
-            # Gradio may resume the generator on a different thread.
-            # Render and close the OpenGL context before yielding each frame.
-            wrist_frame = render("wrist_cam") if source == "Sim" else gr.skip()
-            yield preview_image(trail), wrist_frame
+        for index, pose in enumerate(path[1:], start=1):
+            time.sleep(max(0, started + index / 12 - time.monotonic()))
+            set_pose(state, pose)
+            trail.append(state.site("gripperframe").xpos.copy())
+            yield frame()
         return
 
-    target = angles.copy()
-    target[-1] = np.interp(target[-1], limits[-1], [0, 100])
-    action = dict(zip((name + ".pos" for name in NAMES), target.tolist()))
-    # Each write is clipped relative to the measured pose. Re-read between writes.
-    deadline = time.monotonic() + 12
-    while time.monotonic() < deadline:
-        robot.send_action(action)
-        time.sleep(1 / 30)
-        if np.max(np.abs(measured_pose() - angles)) < 3:
-            yield "", gr.skip()
-            return
-    raise gr.Error("The arm did not reach the requested pose.")
+    samples = SimpleQueue()
+    stop = Event()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        move = executor.submit(drive_real, path, samples, stop)
+        try:
+            while not move.done() or not samples.empty():
+                received = False
+                while True:
+                    try:
+                        measured = samples.get_nowait()
+                    except Empty:
+                        break
+                    set_pose(state, measured)
+                    trail.append(state.site("gripperframe").xpos.copy())
+                    received = True
+                if received:
+                    yield frame()
+                time.sleep(1 / 12)
+            move.result()
+        finally:
+            stop.set()
 
 
 def ports(selected):
@@ -486,6 +584,8 @@ with gr.Blocks(title="SO-101 Lab") as app:
     with gr.Row():
         mode = gr.Radio(["Sim", "Real"], value="Sim", label="Target")
         status = gr.Textbox(label="Connected to", value="Disconnected", interactive=False)
+        start = gr.Button("Connect / switch")
+        stop = gr.Button("Disconnect")
     with gr.Accordion("Real hardware", open=False):
         port = gr.Dropdown(label="Serial port", allow_custom_value=True)
         refresh_ports = gr.Button("Refresh ports")
@@ -501,51 +601,50 @@ with gr.Blocks(title="SO-101 Lab") as app:
             cancel = gr.Button("Cancel calibration")
             calibration_timer = gr.Timer(0.5, active=False)
     with gr.Row():
-        start = gr.Button("Connect / switch")
-        stop = gr.Button("Disconnect")
-    with gr.Row():
         with gr.Column():
             sliders = []
-            for name, (low, high) in zip(NAMES, slider_limits):
+            for index, (name, (low, high)) in enumerate(zip(JOINT_LABELS, slider_limits), 1):
                 sliders.append(gr.Slider(float(low), float(high), step=0.1,
-                                         value=0, label=name + " (°)"))
-            apply = gr.Button("Apply pose")
+                                         value=0, label=f"{index} · {name} (°)"))
+            apply = gr.Button("Apply pose", variant="primary")
             restore_pose = gr.Button("Restore saved angles")
-        preview = gr.HTML(
-            elem_id="simulation-preview",
-            html_template=(
-                f'<canvas width="{PREVIEW_WIDTH}" height="{PREVIEW_HEIGHT}" '
-                'aria-label="Simulation"></canvas>'
-            ),
-            # Render at 2x resolution for a sharper preview on high-DPI displays.
-            css_template="canvas { display: block; width: 100%; max-width: 420px; height: auto; margin: 0 auto; }",
-            js_on_load="""
-                const canvas = element.querySelector("canvas");
-                const context = canvas.getContext("2d");
+        with gr.Column():
+            gr.Markdown("Solid: current · Blue: target · Gray: planned · Cyan: traveled")
+            preview = gr.HTML(
+                elem_id="simulation-preview",
+                html_template=(
+                    f'<canvas width="{PREVIEW_WIDTH}" height="{PREVIEW_HEIGHT}" '
+                    'aria-label="Simulation"></canvas>'
+                ),
+                # Render at 2x resolution for a sharper preview on high-DPI displays.
+                css_template="canvas { display: block; width: 100%; max-width: 420px; height: auto; margin: 0 auto; }",
+                js_on_load="""
+                    const canvas = element.querySelector("canvas");
+                    const context = canvas.getContext("2d");
 
-                async function drawFrame() {
-                    const source = props.value;
-                    if (!source) {
-                        context.clearRect(0, 0, canvas.width, canvas.height);
-                        return;
+                    async function drawFrame() {
+                        const source = props.value;
+                        if (!source) {
+                            context.clearRect(0, 0, canvas.width, canvas.height);
+                            return;
+                        }
+                        // Keep the current pixels until the next frame is decoded.
+                        const frame = new Image();
+                        frame.src = source;
+                        await frame.decode();
+                        if (props.value === source) {
+                            context.drawImage(frame, 0, 0, canvas.width, canvas.height);
+                        }
                     }
-                    // Keep the current pixels until the next frame is decoded.
-                    const frame = new Image();
-                    frame.src = source;
-                    await frame.decode();
-                    if (props.value === source) {
-                        context.drawImage(frame, 0, 0, canvas.width, canvas.height);
-                    }
-                }
 
-                watch("value", drawFrame);
-                drawFrame();
-            """,
-        )
-    with gr.Row():
-        camera_source = gr.Dropdown(label="Wrist camera", choices=[("Simulated wrist camera", "Sim")], value="Sim")
-        refresh_cameras = gr.Button("Refresh cameras")
-    live_wrist = gr.Image(label="Live wrist camera", interactive=False, streaming=True)
+                    watch("value", drawFrame);
+                    drawFrame();
+                """,
+            )
+            with gr.Row():
+                camera_source = gr.Dropdown(label="Wrist camera", choices=[("Simulated wrist camera", "Sim")], value="Sim")
+                refresh_cameras = gr.Button("Refresh cameras")
+            live_wrist = gr.Image(label="Live wrist camera", interactive=False, streaming=True)
     camera_timer = gr.Timer(0.1, active=False)
     wrist = gr.Image(label="Wrist snapshot", type="pil", interactive=False)
     snap = gr.Button("Capture wrist image")
@@ -561,11 +660,13 @@ with gr.Blocks(title="SO-101 Lab") as app:
     queue = dict(concurrency_id="arm", concurrency_limit=1)
     pull.click(update_repository, discard_changes, [update_status, discard_changes],
                api_visibility="private", **queue)
+    real_timer = gr.Timer(0.25, active=False)
     outputs = [token, status, *sliders, preview, wrist, result]
-    start.click(connect, [mode, port, robot_id, camera_source], [*outputs, live_wrist], **queue)
+    start.click(connect, [mode, port, robot_id, camera_source, *sliders],
+                [*outputs, live_wrist, real_timer], **queue)
     def clear_connection():
         disconnect()
-        return None, "Disconnected", *([gr.skip()] * len(NAMES)), "", None, ""
+        return None, "Disconnected", *([gr.skip()] * len(NAMES)), preview_image(), None, "", gr.update(active=False)
 
     def select_target(target):
         cleared = clear_connection()
@@ -585,7 +686,9 @@ with gr.Blocks(title="SO-101 Lab") as app:
             *saved_angles(settings),
         )
 
-    app.load(restore_settings, outputs=[mode, port, robot_id, camera_source, prompt, *sliders])
+    app.load(restore_settings, outputs=[mode, port, robot_id, camera_source, prompt, *sliders]).success(
+        preview_target, sliders, preview, show_progress="hidden", **queue
+    )
     remember_ports.click(
         lambda: ([port.device for port in list_ports.comports()], "Unplug the arm USB cable, then click Check."),
         outputs=[saved_ports, port_hint], **queue,
@@ -600,7 +703,9 @@ with gr.Blocks(title="SO-101 Lab") as app:
     refresh_cameras.click(scan_cameras, camera_source, camera_source, **queue).success(
         update_live_camera, camera_source, [camera_timer, live_wrist], show_progress="hidden"
     )
-    restore_pose.click(lambda: saved_angles(saved_settings()), outputs=sliders, **queue)
+    restore_pose.click(lambda: saved_angles(saved_settings()), outputs=sliders, **queue).success(
+        preview_target, sliders, preview, show_progress="hidden", **queue
+    )
 
     # Save user edits only. Reading the arm on connect can update the sliders.
     for component, name in (
@@ -614,10 +719,14 @@ with gr.Blocks(title="SO-101 Lab") as app:
                      trigger_mode="always_last", show_progress="hidden", api_visibility="private")
 
 
-    stop.click(clear_connection, outputs=outputs, **queue)
-    mode.input(select_target, mode, outputs=outputs, **queue)
+    gr.on([slider.input for slider in sliders], preview_target, sliders, preview,
+          trigger_mode="always_last", show_progress="hidden", **queue)
+    stop.click(clear_connection, outputs=[*outputs, real_timer], **queue)
+    mode.input(select_target, mode, outputs=[*outputs, real_timer], **queue)
     apply.click(apply_pose, [token, mode, camera_source, *sliders],
                 [preview, live_wrist], show_progress="hidden", show_progress_on=[], **queue)
+    real_timer.tick(refresh_real_pose, [token, mode, camera_source, *sliders],
+                    [preview, live_wrist, real_timer], show_progress="hidden", **queue)
     camera_source.change(update_live_camera, camera_source, [camera_timer, live_wrist],
                          show_progress="hidden", **queue)
     camera_timer.tick(live_frame, camera_source, [live_wrist, camera_timer], show_progress="hidden")
