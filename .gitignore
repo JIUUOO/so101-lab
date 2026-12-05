@@ -6,6 +6,7 @@ __pycache__/
 
 # Local sequences saved by the dashboard
 /sequences/
+/calibration/
 
 # Local sim-to-real alignment profiles
 /alignments/
