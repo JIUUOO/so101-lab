@@ -63,7 +63,7 @@ The key is stored locally in `.env`, which Git ignores.
 
 1. In **Real hardware → Find port and calibrate**, click **Start port detection** while the arm USB cable is connected.
 2. Unplug only the arm USB cable and click **Check after unplugging USB**. Reconnect the cable once the dashboard selects the port.
-3. Enter your **Calibration ID**, support the arm, then click **Start calibration**. Follow the LeRobot prompts and use **Enter / continue** whenever they ask for Enter.
+3. Enter your **Calibration ID**, support the arm, then click **Start calibration**. Choose **Redo calibration** if prompted. Set each joint near its middle position, then click **Record middle position and start range sweep**. Move each joint through both ends of its range while watching MIN and MAX, then click **Finish range sweep and save**.
 4. When calibration finishes, use the same port and ID to connect. The `oscar` ID uses `calibration/oscar.json`. Follow LeRobot's prompt to redo or reuse an existing calibration.
 
 ## Update the dashboard

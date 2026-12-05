@@ -491,6 +491,29 @@ def find_port(before):
 calibration_process = None
 calibration_terminal = None
 calibration_log = ""
+calibration_phase = "waiting"
+calibration_prompt = ""
+CALIBRATION_PROMPTS = {
+    "existing": "or type 'c' and press ENTER to run calibration",
+    "middle": "Move the joints to the middle of their range of motion",
+    "ranges": "Recording positions. Press ENTER to stop",
+}
+CALIBRATION_HINTS = {
+    "waiting": "Waiting for LeRobot…",
+    "existing": "Choose whether to redo calibration or reuse the saved file.",
+    "middle": "Support the arm, put each joint near the middle of its range, then start recording.",
+    "ranges": "Move each joint through both ends of its range. Watch MIN and MAX below, then save. Wrist roll uses the full encoder range.",
+}
+
+
+def calibration_controls():
+    return (
+        CALIBRATION_HINTS[calibration_phase],
+        gr.update(interactive=calibration_phase == "existing"),
+        gr.update(interactive=calibration_phase == "existing"),
+        gr.update(interactive=calibration_phase == "middle"),
+        gr.update(interactive=calibration_phase == "ranges"),
+    )
 
 
 def close_calibration():
@@ -503,7 +526,7 @@ def close_calibration():
 def start_calibration(port, robot_id):
     import pty
 
-    global calibration_process, calibration_terminal, calibration_log
+    global calibration_process, calibration_terminal, calibration_log, calibration_phase, calibration_prompt
     if not port or not robot_id:
         raise gr.Error("Select a serial port and enter a Calibration ID.")
     if calibration_process is not None and calibration_process.poll() is None:
@@ -530,35 +553,53 @@ def start_calibration(port, robot_id):
         os.close(slave)
     calibration_terminal = terminal
     os.set_blocking(terminal, False)
-    calibration_log = ""
-    return "Starting calibration…", gr.update(active=True)
+    calibration_log = calibration_prompt = ""
+    calibration_phase = "waiting"
+    return "Starting calibration…", gr.update(active=True), *calibration_controls()
 
 
 def poll_calibration():
-    global calibration_log
+    global calibration_log, calibration_phase, calibration_prompt
     if calibration_terminal is None:
-        return gr.skip(), gr.update(active=False)
+        return gr.skip(), gr.update(active=False), *calibration_controls()
     while True:
         try:
             chunk = os.read(calibration_terminal, 8192)
-        except BlockingIOError:
-            break
         except OSError:
             break
         if not chunk:
             break
-        calibration_log = (calibration_log + chunk.decode(errors="replace"))[-10000:]
+        output = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", chunk.decode(errors="replace"))
+        calibration_prompt += output
+        for phase, prompt in CALIBRATION_PROMPTS.items():
+            if prompt in calibration_prompt:
+                calibration_phase = phase
+        # Retain enough text to detect a prompt split across two reads.
+        calibration_prompt = calibration_prompt[-200:]
+        calibration_log = (calibration_log + output)[-10000:]
     exit_code = calibration_process.poll()
     if exit_code is not None:
         close_calibration()
-        status = "Calibration saved." if exit_code == 0 else f"Calibration ended (exit {exit_code})."
-        return calibration_log + "\n" + status, gr.update(active=False)
-    return calibration_log, gr.skip()
+        calibration_phase = "waiting"
+        status = "Calibration complete." if exit_code == 0 else f"Calibration ended (exit {exit_code})."
+        return calibration_log + "\n" + status, gr.update(active=False), status, *calibration_controls()[1:]
+    output = calibration_log
+    if calibration_phase == "ranges":
+        # LeRobot redraws the same table in the terminal. Show only its latest copy.
+        tables = re.findall(r"NAME +\|[^\n]*\n(?:[^\n]*\|[^\n]*\n){5}", output)
+        if tables:
+            output = tables[-1]
+    return output, gr.skip(), *calibration_controls()
 
 
-def advance_calibration():
-    if calibration_terminal is not None and calibration_process.poll() is None:
-        os.write(calibration_terminal, b"\n")
+def advance_calibration(expected_phase, response=""):
+    global calibration_phase, calibration_prompt
+    if (calibration_phase == expected_phase and calibration_terminal is not None
+            and calibration_process.poll() is None):
+        os.write(calibration_terminal, (response + "\n").encode())
+        calibration_phase = "waiting"
+        calibration_prompt = ""
+    return calibration_controls()
 
 
 def cancel_calibration():
@@ -752,7 +793,13 @@ with gr.Blocks(title="SO-101 Lab") as app:
             port_hint = gr.Textbox(interactive=False, label="Port detection")
             calibrate = gr.Button("Start calibration")
             calibration_output = gr.Textbox(label="LeRobot calibration", lines=8, interactive=False)
-            advance = gr.Button("Enter / continue")
+            calibration_hint = gr.Markdown()
+            with gr.Row():
+                redo_calibration = gr.Button("Redo calibration", interactive=False)
+                reuse_calibration = gr.Button("Use saved calibration", interactive=False)
+            with gr.Row():
+                record_ranges = gr.Button("Record middle position and start range sweep", interactive=False)
+                save_ranges = gr.Button("Finish range sweep and save", interactive=False)
             cancel = gr.Button("Cancel calibration")
             calibration_timer = gr.Timer(0.5, active=False)
     with gr.Row():
@@ -880,10 +927,15 @@ with gr.Blocks(title="SO-101 Lab") as app:
         outputs=[saved_ports, port_hint], **queue,
     )
     check_port.click(find_port, saved_ports, [port, port_hint], **queue)
-    calibrate.click(start_calibration, [port, robot_id], [calibration_output, calibration_timer], **queue)
-    calibration_timer.tick(poll_calibration, outputs=[calibration_output, calibration_timer],
-                           show_progress="hidden", **queue)
-    advance.click(advance_calibration, **queue)
+    calibration_buttons = [calibration_hint, redo_calibration, reuse_calibration,
+                           record_ranges, save_ranges]
+    calibration_outputs = [calibration_output, calibration_timer, *calibration_buttons]
+    calibrate.click(start_calibration, [port, robot_id], calibration_outputs, **queue)
+    calibration_timer.tick(poll_calibration, outputs=calibration_outputs, show_progress="hidden", **queue)
+    redo_calibration.click(partial(advance_calibration, "existing", "c"), outputs=calibration_buttons, **queue)
+    reuse_calibration.click(partial(advance_calibration, "existing"), outputs=calibration_buttons, **queue)
+    record_ranges.click(partial(advance_calibration, "middle"), outputs=calibration_buttons, **queue)
+    save_ranges.click(partial(advance_calibration, "ranges"), outputs=calibration_buttons, **queue)
     cancel.click(cancel_calibration, **queue)
     refresh_ports.click(ports, port, port)
     refresh_cameras.click(scan_cameras, camera_source, camera_source, **queue).success(
