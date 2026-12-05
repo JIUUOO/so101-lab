@@ -1,6 +1,7 @@
 """Local, single-operator SO-101 dashboard. Run with uv run python tools/dashboard.py."""
 import atexit
 import base64
+import hashlib
 import json
 import re
 import sys
@@ -47,6 +48,8 @@ indices = [model.joint(name).qposadr[0] for name in NAMES]
 limits = np.rad2deg([model.joint(name).range for name in NAMES])
 slider_limits = np.column_stack((np.ceil(limits[:, 0] * 10),
                                  np.floor(limits[:, 1] * 10))) / 10
+sign = np.ones(6)
+offset = np.zeros(6)
 robot = None
 connection = None
 env_lock = Lock()
@@ -68,12 +71,62 @@ def disconnect():
 atexit.register(disconnect)
 
 
-def measured_pose():
+def encoder_pose():
     observation = robot.get_observation()
     angles = np.array([observation[name + ".pos"] for name in NAMES])
     # LeRobot reports the jaw opening as a percentage even in degree mode.
     angles[-1] = np.interp(angles[-1], [0, 100], limits[-1])
     return angles
+
+
+def alignment_file():
+    # A new motor calibration changes the meaning of the encoder angles.
+    values = [(name, vars(robot.calibration[name])) for name in NAMES]
+    key = json.dumps([robot.id, values], sort_keys=True).encode()
+    return ROOT / "alignments" / (hashlib.sha256(key).hexdigest() + ".json")
+
+
+def measured_pose():
+    return sign * encoder_pose() + offset
+
+
+def align_pose(stage, token, mode, samples, *angles):
+    check_connection(token, mode)
+    if mode != "Real" or not teaching:
+        raise gr.Error("Connect the real arm and release torque in Teach first.")
+    real = encoder_pose()[:5]
+    target = np.asarray(angles[:5])
+    if stage == "A":
+        return {"token": token, "A": [real.tolist(), target.tolist()]}, "Pose A recorded."
+    if samples.get("token") != token or "A" not in samples:
+        raise gr.Error("Record pose A for this connection first.")
+    first_real, first_target = np.asarray(samples["A"])
+    if stage == "B":
+        travel = real - first_real
+        model_travel = target - first_target
+        for name, a, b in zip(NAMES, travel, model_travel):
+            if min(abs(a), abs(b)) < 15 or abs(abs(a) - abs(b)) > 5:
+                raise gr.Error(f"{name}: move at least 15° from A and match both travels within 5°.")
+        direction = np.sign(travel * model_travel)
+        bias = (target + first_target - direction * (real + first_real)) / 2
+        return {**samples, "B": real.tolist(), "sign": direction.tolist(),
+                "offset": bias.tolist()}, "Pose B recorded. Match a third pose to validate."
+    if "B" not in samples:
+        raise gr.Error("Record pose B first.")
+    if np.any(np.minimum(abs(real - first_real), abs(real - samples["B"])) < 5):
+        raise gr.Error("Move each arm joint at least 5° away from both recorded poses.")
+    residual = samples["sign"] * real + samples["offset"] - target
+    report = ", ".join(f"{name} {error:+.1f}°" for name, error in zip(NAMES, residual))
+    if np.max(abs(residual)) > 5:
+        return samples, "Check the reference poses and retry. Residuals: " + report
+    path = alignment_file()
+    path.parent.mkdir(exist_ok=True)
+    profile = {"sign": samples["sign"], "offset": samples["offset"]}
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(profile, indent=2))
+    temporary.replace(path)
+    sign[:5], offset[:5] = profile["sign"], profile["offset"]
+    return {}, "Alignment saved. Validation residuals: " + report
 
 
 def pose_data():
@@ -158,6 +211,12 @@ def connect(mode, port, robot_id, source="Sim", *requested_angles):
             robot.connect(calibrate=False)
             if not robot.is_calibrated:
                 raise gr.Error("Calibrate this arm with LeRobot first.")
+            sign[:] = 1
+            offset[:] = 0
+            path = alignment_file()
+            if path.is_file():
+                profile = json.loads(path.read_text())
+                sign[:5], offset[:5] = profile["sign"], profile["offset"]
             angles = measured_pose()
             set_pose(real_data, np.deg2rad(angles))
         except Exception:
@@ -210,6 +269,7 @@ def drive_real(path, samples, stop, move_s):
         progress = min(elapsed / move_s, 1)
         blend = 3 * progress**2 - 2 * progress**3
         command = np.rad2deg(path[0] + (path[-1] - path[0]) * blend)
+        command = sign * (command - offset)
         command[-1] = np.interp(command[-1], limits[-1], [0, 100])
         action = dict(zip((name + ".pos" for name in NAMES), command.tolist()))
         robot.send_action(action)
@@ -229,11 +289,26 @@ def apply_pose(token, mode, source, *angles):
     yield from move_pose(source, angles)
 
 
+def validate_target(angles, real=False):
+    bounds = slider_limits.copy()
+    if real:
+        # LeRobot's degree mode uses the midpoint of the calibrated encoder range.
+        for index, name in enumerate(NAMES[:-1]):
+            joint = robot.calibration[name]
+            resolution = robot.bus.resolution(robot.bus.motors[name].model)
+            half_range = (joint.range_max - joint.range_min) * 180 / (resolution - 1)
+            bounds[index] = offset[index] + np.array([-half_range, half_range])
+        bounds[-1] = limits[-1]
+    for name, angle, (low, high) in zip(NAMES, angles, bounds):
+        if not low <= angle <= high:
+            mode = "Real calibration" if real else "Sim model"
+            raise gr.Error(f"{name}: {angle:.2f}° is outside the {mode} range ({low:.2f}° to {high:.2f}°).")
+
+
 def move_pose(source, angles, move_s=2, stop=None):
     stop = Event() if stop is None else stop
     angles = np.asarray(angles, dtype=float)
-    if not np.all((angles >= slider_limits[:, 0]) & (angles <= slider_limits[:, 1])):
-        raise gr.Error("Set all six angles within the slider limits.")
+    validate_target(angles, real=robot is not None)
     state = pose_data()
     if robot is not None:
         set_pose(state, np.deg2rad(measured_pose()))
@@ -311,10 +386,8 @@ def read_sequence(text):
             raise ValueError("Expected a poses object and a steps list.")
         for name, pose in poses.items():
             angles = np.asarray(pose, dtype=float)
-            if angles.shape != (6,) or not np.all(
-                (angles >= slider_limits[:, 0]) & (angles <= slider_limits[:, 1])
-            ):
-                raise ValueError(f"{name}: expected six angles within the slider limits.")
+            if angles.shape != (6,) or not np.isfinite(angles).all():
+                raise ValueError(f"{name}: expected six finite angles.")
         for step in steps:
             torque = np.asarray(step.get("torque_pct", [100] * 6), dtype=float)
             if step["pose"] not in poses:
@@ -340,7 +413,7 @@ def capture_preset(token, mode, name, text, *torque):
         if document.get("calibration_id") not in (None, robot.id):
             raise gr.Error("This sequence uses a different calibration ID.")
         document["calibration_id"] = robot.id
-    angles = measured_pose() if mode == "Real" else np.rad2deg(data.qpos[indices])
+    angles = encoder_pose() if mode == "Real" else np.rad2deg(data.qpos[indices])
     document["poses"][name] = angles.round(2).tolist()
     document["steps"].append({"pose": name, "move_s": 2, "hold_s": 0, "torque_pct": list(torque)})
     result = json.dumps(document, indent=2)
@@ -390,6 +463,12 @@ def play_sequence(token, mode, source, text):
             raise gr.Error("The sequence calibration ID must match the connected arm.")
         bus = robot.bus
 
+    poses = document["poses"]
+    if bus:
+        poses = {name: sign * np.asarray(pose) + offset for name, pose in poses.items()}
+    for step in document["steps"]:
+        validate_target(poses[step["pose"]], real=mode == "Real")
+
     sequence_stop.clear()
     original = bus.sync_read("Torque_Limit", normalize=False) if bus else {}
     maximum = bus.sync_read("Max_Torque_Limit", normalize=False) if bus else {}
@@ -405,7 +484,7 @@ def play_sequence(token, mode, source, text):
                 bus.sync_write("Torque_Limit", requested, normalize=False)
                 if bus.sync_read("Torque_Limit", normalize=False) != requested:
                     raise gr.Error("Could not verify the motor torque limits.")
-            for preview, wrist in move_pose(source, document["poses"][step["pose"]],
+            for preview, wrist in move_pose(source, poses[step["pose"]],
                                             float(step.get("move_s", 2)), sequence_stop):
                 yield preview, wrist, f"Step {index} · {step['pose']}"
             if sequence_stop.wait(float(step.get("hold_s", 0))):
@@ -853,6 +932,15 @@ with gr.Blocks(title="SO-101 Lab") as app:
             teach_on = gr.Button("Teach · release torque")
             teach_off = gr.Button("Hold current pose")
         sequence_status = gr.Textbox(label="Sequence status", interactive=False)
+        with gr.Accordion("Sim ↔ Real alignment", open=False):
+            gr.Markdown("Release torque, position the arm, then match the blue target with the main sliders. "
+                        "Record A and B with at least 15° of travel per arm joint. "
+                        "Match a third pose to check the fit before saving. The gripper is excluded.")
+            alignment_samples = gr.State({})
+            with gr.Row():
+                alignment_buttons = [gr.Button(label) for label in
+                                     ("Record A", "Record B", "Validate and save")]
+            alignment_status = gr.Textbox(label="Alignment result", interactive=False)
         preset_name = gr.Textbox(label="Preset name")
         with gr.Row():
             torque_limits = [
@@ -886,6 +974,9 @@ with gr.Blocks(title="SO-101 Lab") as app:
                api_visibility="private", **queue)
     teach_on.click(partial(teach, enabled=True), [token, mode], sequence_status, **queue)
     teach_off.click(partial(teach, enabled=False), [token, mode], sequence_status, **queue)
+    for stage, button in zip(("A", "B", "validate"), alignment_buttons):
+        button.click(partial(align_pose, stage), [token, mode, alignment_samples, *sliders],
+                     [alignment_samples, alignment_status], **queue)
     capture_step.click(capture_preset, [token, mode, preset_name, sequence_text, *torque_limits],
                        sequence_text, **queue)
     save_steps.click(save_sequence, [sequence_name, sequence_text], [sequence_name, sequence_status], **queue)
