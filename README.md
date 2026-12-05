@@ -71,3 +71,12 @@ The key is stored locally in `.env`, which Git ignores.
 1. Open **Repository update** and click **Pull latest changes**.
 2. If tracked changes block the update, review the listed files. Check **Discard tracked changes** and click **Pull latest changes** again to set those edits aside in a Git stash.
 3. After a successful update, stop the dashboard and restart it with `uv run --locked python tools/dashboard.py`. If the lockfile changed, `uv` syncs the dependencies on launch.
+
+## Teach and replay
+
+1. Connect in **Real**, support the arm, then open **Teach and replay** and release torque. Move the arm by hand.
+2. Name the preset, set the six motor torque percentages, and click **Capture pose and append step**. The JSON editor shows the measured angles and the new step.
+3. Edit the step order, `move_s`, `hold_s`, and `torque_pct` as needed. Use **Save** or **Load** to work with JSON files under `sequences/`.
+4. Preview a sequence with **Play on connected target** in Sim. In Real, use **Hold current pose** to exit Teach before replaying. Real playback requires the calibration ID recorded in the file.
+
+Torque percentages act as per-motor limits during Real playback and respect the arm's existing limits. The previous limits are restored after playback. **Stop sequence** stops sending new motion targets and leaves torque enabled. Sim previews the path without modeling torque.
