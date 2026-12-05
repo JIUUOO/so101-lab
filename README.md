@@ -46,7 +46,7 @@
 1. Open the localhost URL printed in the terminal.
 2. Select **Sim** or **Real**, then click **Connect / switch**. For **Real**, choose a serial port and enter the LeRobot calibration ID first. The default ID, `oscar`, loads `calibration/oscar.json` from this repository. Use **Refresh ports** after plugging in the arm.
 3. Adjust the six joint sliders and click **Apply pose**. In **Sim**, the preview animates the move and traces the gripper path in cyan.
-4. Select your physical camera by name to start **Live wrist camera**. Click **Capture wrist image** to freeze a separate snapshot for Gemini. Use **Refresh cameras** after plugging one in. You can use a physical camera while running Sim or before connecting the arm.
+4. Select a camera in **Wrist camera**. The simulated view updates with each simulated move. A physical camera streams continuously. Click **Capture wrist image** to freeze a separate snapshot for Gemini. Use **Refresh cameras** after plugging one in. You can use a physical camera while running Sim or before connecting the arm.
 5. To analyze the snapshot, save your API key under **Gemini settings**, edit the prompt, then click **Send snapshot and prompt to Gemini**. The response appears under **Result**.
 6. Click **Disconnect** when finished. Disconnecting the real arm releases motor torque.
 

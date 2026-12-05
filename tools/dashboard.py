@@ -86,7 +86,7 @@ def preview_image(trail=()):
     return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
 
 
-def connect(mode, port, robot_id):
+def connect(mode, port, robot_id, source="Sim"):
     global robot, connection
     if calibration_process is not None and calibration_process.poll() is None:
         raise gr.Error("Finish or cancel calibration before connecting.")
@@ -113,7 +113,8 @@ def connect(mode, port, robot_id):
         angles = [gr.skip()] * len(NAMES)
     preview = preview_image() if mode == "Sim" else ""
     connection = uuid4().hex
-    return connection, mode, *angles, preview, None, ""
+    wrist_frame = render("wrist_cam") if source == "Sim" else gr.skip()
+    return connection, mode, *angles, preview, None, "", wrist_frame
 
 
 def check_connection(token, mode):
@@ -123,7 +124,7 @@ def check_connection(token, mode):
         raise gr.Error("This session is disconnected. Click Connect / switch, then retry.")
 
 
-def apply_pose(token, mode, *angles):
+def apply_pose(token, mode, source, *angles):
     check_connection(token, mode)
     angles = np.asarray(angles, dtype=float)
     if not np.all((angles >= slider_limits[:, 0]) & (angles <= slider_limits[:, 1])):
@@ -147,7 +148,8 @@ def apply_pose(token, mode, *angles):
 
             # Gradio may resume the generator on a different thread.
             # Render and close the OpenGL context before yielding each frame.
-            yield preview_image(trail)
+            wrist_frame = render("wrist_cam") if source == "Sim" else gr.skip()
+            yield preview_image(trail), wrist_frame
         return
 
     target = angles.copy()
@@ -159,7 +161,7 @@ def apply_pose(token, mode, *angles):
         robot.send_action(action)
         time.sleep(1 / 30)
         if np.max(np.abs(measured_pose() - angles)) < 3:
-            yield ""
+            yield "", gr.skip()
             return
     raise gr.Error("The arm did not reach the requested pose.")
 
@@ -402,7 +404,8 @@ def capture(source):
 
 def update_live_camera(source):
     stop_camera()
-    return gr.update(active=bool(source and source != "Sim")), None
+    wrist_frame = render("wrist_cam") if source == "Sim" else None
+    return gr.update(active=bool(source and source != "Sim")), wrist_frame
 
 
 def live_frame(source):
@@ -559,7 +562,7 @@ with gr.Blocks(title="SO-101 Lab") as app:
     pull.click(update_repository, discard_changes, [update_status, discard_changes],
                api_visibility="private", **queue)
     outputs = [token, status, *sliders, preview, wrist, result]
-    start.click(connect, [mode, port, robot_id], outputs, **queue)
+    start.click(connect, [mode, port, robot_id, camera_source], [*outputs, live_wrist], **queue)
     def clear_connection():
         disconnect()
         return None, "Disconnected", *([gr.skip()] * len(NAMES)), "", None, ""
@@ -613,9 +616,10 @@ with gr.Blocks(title="SO-101 Lab") as app:
 
     stop.click(clear_connection, outputs=outputs, **queue)
     mode.input(select_target, mode, outputs=outputs, **queue)
-    apply.click(apply_pose, [token, mode, *sliders], preview, show_progress="hidden", **queue)
+    apply.click(apply_pose, [token, mode, camera_source, *sliders],
+                [preview, live_wrist], show_progress="hidden", show_progress_on=[], **queue)
     camera_source.change(update_live_camera, camera_source, [camera_timer, live_wrist],
-                         show_progress="hidden")
+                         show_progress="hidden", **queue)
     camera_timer.tick(live_frame, camera_source, [live_wrist, camera_timer], show_progress="hidden")
     app.unload(stop_camera)
     snap.click(capture, camera_source, wrist, **queue)
