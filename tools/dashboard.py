@@ -72,6 +72,8 @@ SETTLE_TIMEOUT_S = 2.0
 # force. Steps marked "grip" command the gripper past that angle so it squeezes.
 GRIPPER_SQUEEZE_DEG = 8.0
 STEP_HEADERS = ["Pose", "Move (s)", "Hold (s)", "Grip"]
+# Initial pose in model degrees: the folded rest pose measured on the oscar arm.
+INIT_POSE_DEG = [7, -94, 93, 24.5, -90, -5]
 GEMINI_MODEL = "gemini-3.1-flash-lite"
 # Gemini can always decline, so an unclear image never moves the arm.
 UNKNOWN_BIN = "unknown"
@@ -1112,7 +1114,9 @@ with gr.Blocks(title="SO-101 Lab") as app:
                 sliders.append(gr.Slider(float(low), float(high), step=0.1,
                                          value=0, label=f"{index} · {name} (°)"))
             apply = gr.Button("Apply pose", variant="primary")
-            restore_pose = gr.Button("Restore saved angles")
+            with gr.Row():
+                init_pose = gr.Button("Init pose")
+                restore_pose = gr.Button("Restore saved angles")
         with gr.Column():
             gr.Markdown("Solid: current · Blue: target · Gray: planned · Cyan: traveled")
             preview = gr.HTML(
@@ -1319,6 +1323,10 @@ with gr.Blocks(title="SO-101 Lab") as app:
     refresh_ports.click(ports, port, port)
     refresh_cameras.click(scan_cameras, camera_source, camera_source, **queue).success(
         update_live_camera, camera_source, [camera_timer, live_wrist], show_progress="hidden"
+    )
+    # Init pose only sets the sliders. Apply pose moves the arm.
+    init_pose.click(lambda: INIT_POSE_DEG, outputs=sliders, **queue).success(
+        preview_target, sliders, preview, show_progress="hidden", **queue
     )
     restore_pose.click(lambda: saved_angles(saved_settings()), outputs=sliders, **queue).success(
         preview_target, sliders, preview, show_progress="hidden", **queue
