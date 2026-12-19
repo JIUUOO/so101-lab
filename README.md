@@ -52,6 +52,14 @@
 
 Target, serial port, calibration ID, camera, joint angles, and prompt are saved in `.env` when edited and restored when the page opens. Use **Restore saved angles** to recall your target after connecting to a real arm, which initially shows its measured angles.
 
+## AI sorting
+
+1. Teach one sequence per object and save it under a name that describes the object or bin, for example `plastic` and `paper`. Each sequence should pick the object up, drop it in its bin, and return. Optionally save a `look` sequence that points the wrist camera at the object.
+2. Open **AI sorting**. Choose the look pose if you have one. Every other saved sequence is an option.
+3. Click **Classify only** to check Gemini's answer without moving, or **Classify and sort** to play the chosen sequence. The image sent to Gemini, the answer, the response time, and the options appear below.
+
+Gemini chooses by file name and can only answer a saved sequence name or `unknown`. An `unknown` answer leaves the arm still, so keep unrelated test sequences out of `sequences/` or give them names that match no object. **Playback speed (%)** under **Teach and replay** also applies here. Sorting needs a saved Gemini API key.
+
 ## Gemini key (optional)
 
 1. Open **Gemini settings**, enter your API key, and click **Save API key**.

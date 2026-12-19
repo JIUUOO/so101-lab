@@ -72,6 +72,13 @@ SETTLE_TIMEOUT_S = 2.0
 # force. Steps marked "grip" command the gripper past that angle so it squeezes.
 GRIPPER_SQUEEZE_DEG = 8.0
 STEP_HEADERS = ["Pose", "Move (s)", "Hold (s)", "Grip"]
+GEMINI_MODEL = "gemini-3.1-flash-lite"
+# Gemini can always decline, so an unclear image never moves the arm.
+UNKNOWN_BIN = "unknown"
+DEFAULT_SORT_PROMPT = ("The wrist camera of a robot arm is looking at one object to sort. "
+                       "Each option is the file name of a saved robot motion. Choose the motion "
+                       "whose name fits this object. Choose unknown if no object is visible, "
+                       "no name fits, or you are not sure.")
 EMPTY_SEQUENCE = json.dumps({"calibration_id": None, "poses": {}, "steps": []}, indent=2)
 
 
@@ -984,19 +991,70 @@ def save_gemini_key(key):
     return "", "Saved locally."
 
 
+def ask_gemini(contents, config=None):
+    key = saved_settings().get("GEMINI_API_KEY")
+    if not key:
+        raise gr.Error("Save a Gemini API key under Gemini settings first.")
+    with genai.Client(api_key=key) as client:
+        response = client.models.generate_content(model=GEMINI_MODEL, contents=contents, config=config)
+    return response.text
+
+
 def analyze(image, prompt):
     if image is None:
         raise gr.Error("Capture a wrist image first.")
     buffer = BytesIO()
     image.save(buffer, format="PNG")
     photo = types.Part.from_bytes(data=buffer.getvalue(), mime_type="image/png")
-    key = saved_settings().get("GEMINI_API_KEY")
-    with genai.Client(api_key=key) as client:
-        response = client.models.generate_content(
-            model="gemini-3.1-flash-lite",
-            contents=[photo, prompt],
-        )
-    return response.text
+    return ask_gemini([photo, prompt])
+
+
+def choose_bin(image, prompt, bins):
+    _, png = cv2.imencode(".png", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+    photo = types.Part.from_bytes(data=png.tobytes(), mime_type="image/png")
+    # The enum response limits the answer to one bin name or unknown.
+    config = types.GenerateContentConfig(
+        temperature=0, response_mime_type="text/x.enum",
+        response_schema={"type": "STRING", "enum": [*bins, UNKNOWN_BIN]})
+    return ask_gemini([photo, f"{prompt}\nOptions: {', '.join(bins)}"], config).strip()
+
+
+def sort_object(token, mode, source, speed, prompt, look_sequence, move=True):
+    check_connection(token, mode)
+    if mode == "Real" and source == "Sim":
+        raise gr.Error("Select the physical wrist camera under Wrist camera. "
+                       "The simulated camera cannot see real objects.")
+    # Every saved sequence except the look pose is a candidate, judged by its file name.
+    bins = [name for name in sequence_names() if name != look_sequence]
+    if not bins:
+        raise gr.Error("Save at least one sequence named after its object, for example plastic.")
+    if look_sequence and not sequence_file(look_sequence).is_file():
+        raise gr.Error(f"No saved sequence named {look_sequence}. Click Refresh files.")
+    sequence_stop.clear()
+    if look_sequence:
+        for preview, live, status in play_sequence_file(token, mode, source, speed, look_sequence):
+            yield preview, live, f"Look · {status}", gr.skip(), gr.skip()
+        if sequence_stop.is_set():
+            return
+    image = capture(source)
+    yield gr.skip(), gr.skip(), "Asking Gemini…", image, ""
+    started = time.monotonic()
+    choice = choose_bin(image, prompt, bins)
+    decision = f"{choice} · {time.monotonic() - started:.1f} s · options: {', '.join(bins)}"
+    print(f"Sorting: Gemini chose {decision}", flush=True)
+    if choice not in bins:
+        yield gr.skip(), gr.skip(), f"Gemini answered {choice}. The arm stays still.", gr.skip(), decision
+        return
+    if not move or sequence_stop.is_set():
+        yield gr.skip(), gr.skip(), f"Classified as {choice}. The arm did not move.", gr.skip(), decision
+        return
+    for preview, live, status in play_sequence_file(token, mode, source, speed, choice):
+        yield preview, live, f"{choice} · {status}", gr.skip(), decision
+
+
+def refresh_look_choices(look_sequence):
+    names = sequence_names()
+    return gr.update(choices=[("None", ""), *names], value=look_sequence if look_sequence in names else "")
 
 
 # Gradio can briefly mark the preview pending before the queue reports
@@ -1143,6 +1201,24 @@ with gr.Blocks(title="SO-101 Lab") as app:
         with gr.Accordion("Advanced: sequence JSON", open=False):
             sequence_text = gr.Code(value=EMPTY_SEQUENCE, language="json", label="Sequence")
 
+    with gr.Accordion("AI sorting", open=False):
+        gr.Markdown("Gemini looks at the wrist camera and picks the saved sequence whose file name fits "
+                    "the object, then the arm plays it. Name each sequence after its object or bin, "
+                    "for example `plastic` and `paper`. If no name fits, the arm stays still.")
+        with gr.Row():
+            look_sequence = gr.Dropdown(choices=[("None", ""), *sequence_names()], value="",
+                                        label="Look pose before capture (optional)")
+            refresh_bins = gr.Button("Refresh files")
+        sort_prompt = gr.Textbox(label="Sorting prompt", value=DEFAULT_SORT_PROMPT, lines=2)
+        with gr.Row():
+            classify_only = gr.Button("Classify only")
+            classify_and_sort = gr.Button("Classify and sort", variant="primary")
+            stop_sorting = gr.Button("Stop")
+        sort_status = gr.Textbox(label="Sorting status", interactive=False)
+        with gr.Row():
+            sort_snapshot = gr.Image(label="Image sent to Gemini", interactive=False)
+            sort_decision = gr.Textbox(label="Gemini choice · response time · options", interactive=False)
+
     wrist = gr.Image(label="Wrist snapshot", type="pil", interactive=False)
     snap = gr.Button("Capture wrist image")
     with gr.Accordion("Gemini settings", open=False):
@@ -1184,6 +1260,14 @@ with gr.Blocks(title="SO-101 Lab") as app:
                     [preview, live_wrist, sequence_status], show_progress="hidden",
                     api_name="play_sequence_file", **queue)
     stop_steps.click(sequence_stop.set, queue=False)
+    sort_inputs = [token, mode, camera_source, playback_speed, sort_prompt, look_sequence]
+    sort_outputs = [preview, live_wrist, sort_status, sort_snapshot, sort_decision]
+    classify_only.click(partial(sort_object, move=False), sort_inputs, sort_outputs,
+                        show_progress="hidden", **queue)
+    classify_and_sort.click(sort_object, sort_inputs, sort_outputs, show_progress="hidden",
+                            api_name="sort_object", **queue)
+    stop_sorting.click(sequence_stop.set, queue=False)
+    refresh_bins.click(refresh_look_choices, look_sequence, look_sequence)
     real_timer = gr.Timer(0.25, active=False)
     outputs = [token, status, *sliders, preview, wrist, result]
     start.click(connect, [mode, port, robot_id, camera_source, *sliders],
