@@ -74,10 +74,11 @@ The key is stored locally in `.env`, which Git ignores.
 
 ## Teach and replay
 
-1. Connect in **Real**, support the arm, then open **Teach and replay** and release torque. Move the arm by hand.
-2. Name the preset, set the six motor torque percentages, and click **Capture pose and append step**. Check **Gripping an object** first when the jaws hold an object in this pose, including the steps that carry it. The JSON editor shows the measured angles and the new step.
-3. Edit the step order, `move_s`, `hold_s`, `grip`, and `torque_pct` as needed. Use **Save** or **Load** to work with JSON files under `sequences/`.
-4. Preview a sequence with **Play on connected target** in Sim. In Real, use **Hold current pose** to exit Teach before replaying. Real playback requires the calibration ID recorded in the file.
+1. Connect in **Real**, support the arm, then open **Teach and replay** and click **Teach · release torque**. The arm joints go limp so you can move them by hand. The gripper keeps torque. Use **Open gripper**, **Close gripper**, or the **Gripper** slider to set it.
+2. Click **Capture pose and append step**. Poses are named `pose_1`, `pose_2`, and so on unless you type a name. **Grip** is checked automatically when the closed gripper stops on an object.
+3. Edit **Move (s)**, **Hold (s)**, and **Grip** directly in the **Steps** table. Select a row, then use **Move up**, **Move down**, or **Delete step**. **Advanced: sequence JSON** shows the same sequence as text, and **Advanced: torque limits for new steps** sets the per-motor torque for the next captures.
+4. Use **Save** or **Load** to work with JSON files under `sequences/`. Real playback requires the calibration ID recorded in the file.
+5. Set **Playback speed (%)**, then click **Play steps above** to play the table, or **Play saved file by name** to play `sequences/<name>.json` without loading it. Playing or applying a pose during Teach holds the current pose first. Preview in Sim before playing on the real arm.
 
 Each step ends when every joint is within 2° of its target, when the arm stops moving (for example, when the gripper closes on an object), or 2 seconds after the planned move. The sequence status shows any joint that stopped short. In a `grip` step the gripper is commanded past the taught angle so it squeezes the object.
 

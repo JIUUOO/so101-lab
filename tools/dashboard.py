@@ -22,6 +22,7 @@ import cv2
 import gradio as gr
 import mujoco
 import numpy as np
+import pandas as pd
 from dotenv import dotenv_values, set_key
 
 from google import genai
@@ -33,6 +34,7 @@ ENV_FILE = ROOT / ".env"
 CALIBRATION_DIR = ROOT / "calibration"
 SCENE = ROOT / "external/mujoco_menagerie/robotstudio_so101/scene.xml"
 NAMES = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
+ARM_JOINTS = list(NAMES[:-1])
 JOINT_LABELS = ("Base", "Shoulder", "Elbow", "Wrist pitch", "Wrist roll", "Gripper")
 PREVIEW_WIDTH = 840
 PREVIEW_HEIGHT = 630
@@ -69,6 +71,7 @@ SETTLE_TIMEOUT_S = 2.0
 # A taught grasp records the angle where the jaws touch the object, which holds it with no
 # force. Steps marked "grip" command the gripper past that angle so it squeezes.
 GRIPPER_SQUEEZE_DEG = 8.0
+STEP_HEADERS = ["Pose", "Move (s)", "Hold (s)", "Grip"]
 EMPTY_SEQUENCE = json.dumps({"calibration_id": None, "poses": {}, "steps": []}, indent=2)
 
 
@@ -331,11 +334,11 @@ def describe_arrival(status, error):
     return f"{status} ({', '.join(missed)})"
 
 
-def apply_pose(token, mode, source, *angles):
+def apply_pose(token, mode, source, speed, *angles):
     check_connection(token, mode)
     if teaching:
-        raise gr.Error("Hold the current pose to exit Teach before moving.")
-    status, error = yield from move_pose(source, angles)
+        hold_current_pose()
+    status, error = yield from move_pose(source, angles, 2 * 100 / speed)
     if status not in ("reached", "stopped"):
         gr.Warning("Pose " + describe_arrival(status, error))
 
@@ -409,6 +412,17 @@ def move_pose(source, angles, move_s=2, stop=None, grip=False):
             worker_stop.set()
 
 
+def hold_current_pose():
+    global teaching
+    # Set the hold position before restoring torque to avoid a stale goal.
+    positions = robot.bus.sync_read("Present_Position", ARM_JOINTS, normalize=False)
+    robot.bus.sync_write("Goal_Position", positions, normalize=False)
+    if robot.bus.sync_read("Goal_Position", ARM_JOINTS, normalize=False) != positions:
+        raise gr.Error("Could not verify the hold position. Torque stays off.")
+    robot.bus.enable_torque(ARM_JOINTS)
+    teaching = False
+
+
 def teach(token, mode, enabled):
     global teaching
     check_connection(token, mode)
@@ -416,17 +430,27 @@ def teach(token, mode, enabled):
         raise gr.Error("Teach requires a connected real arm.")
     if enabled:
         teaching = True
-        robot.bus.disable_torque()
-    else:
-        if teaching:
-            # Set the hold position before restoring torque to avoid a stale goal.
-            positions = robot.bus.sync_read("Present_Position", normalize=False)
-            robot.bus.sync_write("Goal_Position", positions, normalize=False)
-            if robot.bus.sync_read("Goal_Position", normalize=False) != positions:
-                raise gr.Error("Could not verify the hold position. Torque stays off.")
-            robot.bus.enable_torque()
-        teaching = False
-    return "Teach active · torque off" if teaching else "Holding current pose"
+        # The gripper keeps torque so it can be opened and closed with the dashboard buttons.
+        robot.bus.disable_torque(ARM_JOINTS)
+    elif teaching:
+        hold_current_pose()
+    status = "Teach active · arm free, gripper on buttons" if teaching else "Holding current pose"
+    return status, round(float(encoder_pose()[-1]))
+
+
+def command_gripper(token, mode, angle):
+    check_connection(token, mode)
+    if mode != "Real":
+        raise gr.Error("Gripper buttons control the real arm.")
+    robot.send_action({"gripper.pos": float(np.interp(angle, limits[-1], [0, 100]))})
+    return round(angle)
+
+
+def gripper_on_object():
+    # A gripper told to close further than it is has stopped on an object.
+    goal = robot.bus.read("Goal_Position", "gripper")
+    present = robot.bus.read("Present_Position", "gripper")
+    return np.interp(present - goal, [0, 100], [0, np.ptp(limits[-1])]) > ARRIVAL_TOLERANCE_DEG
 
 
 def read_sequence(text):
@@ -457,23 +481,89 @@ def read_sequence(text):
     return document
 
 
-def capture_preset(token, mode, name, text, grip, *torque):
+def next_pose_name(poses):
+    number = len(poses) + 1
+    while f"pose_{number}" in poses:
+        number += 1
+    return f"pose_{number}"
+
+
+def capture_preset(token, mode, name, text, *torque):
     check_connection(token, mode)
-    name = name.strip()
     document = read_sequence(text)
-    if not name or name in document["poses"]:
-        raise gr.Error("Enter a new preset name.")
+    name = name.strip() or next_pose_name(document["poses"])
+    if name in document["poses"]:
+        raise gr.Error(f"The pose name {name} is already used.")
+    grip = False
     if mode == "Real":
         if document.get("calibration_id") not in (None, robot.id):
             raise gr.Error("This sequence uses a different calibration ID.")
         document["calibration_id"] = robot.id
+        grip = bool(gripper_on_object())
     angles = encoder_pose() if mode == "Real" else np.rad2deg(data.qpos[indices])
     document["poses"][name] = angles.round(2).tolist()
     document["steps"].append({"pose": name, "move_s": 2, "hold_s": 0, "grip": grip,
                               "torque_pct": list(torque)})
     result = json.dumps(document, indent=2)
     read_sequence(result)
-    return result
+    return result, ""
+
+
+def step_table(text):
+    try:
+        document = read_sequence(text)
+    except gr.Error:
+        return gr.skip()
+    rows = [[step["pose"], float(step.get("move_s", 2)), float(step.get("hold_s", 0)),
+             bool(step.get("grip", False))] for step in document["steps"]]
+    return pd.DataFrame(rows, columns=STEP_HEADERS)
+
+
+def edit_steps(rows, text):
+    document = read_sequence(text)
+    rows = [row for row in rows if str(row[0]).strip()]
+    try:
+        if len(rows) != len(document["steps"]):
+            raise ValueError("Use Capture and Delete to add or remove steps.")
+        for step, (pose, move_s, hold_s, grip) in zip(document["steps"], rows):
+            if isinstance(grip, str):
+                grip = grip.strip().lower() in ("true", "1", "yes")
+            step.update(pose=str(pose).strip(), move_s=float(move_s), hold_s=float(hold_s),
+                        grip=bool(grip))
+        result = json.dumps(document, indent=2)
+        read_sequence(result)
+    except (ValueError, TypeError, gr.Error) as error:
+        gr.Warning(f"Edit not applied. {error}")
+        return gr.skip(), step_table(text)
+    return result, gr.skip()
+
+
+def select_step(text, event: gr.SelectData):
+    row = event.index[0]
+    document = read_sequence(text)
+    if not 0 <= row < len(document["steps"]):
+        return None, ""
+    return row, f"Selected step {row + 1} · {document['steps'][row]['pose']}"
+
+
+def rearrange_step(change, text, row):
+    document = read_sequence(text)
+    steps = document["steps"]
+    if row is None or not 0 <= row < len(steps):
+        raise gr.Error("Select a step in the table first.")
+    if change == "delete":
+        removed = steps.pop(row)
+        if all(step["pose"] != removed["pose"] for step in steps):
+            del document["poses"][removed["pose"]]
+        row = min(row, len(steps) - 1) if steps else None
+    else:
+        new_row = row + (-1 if change == "up" else 1)
+        if not 0 <= new_row < len(steps):
+            return gr.skip(), row, gr.skip()
+        steps[row], steps[new_row] = steps[new_row], steps[row]
+        row = new_row
+    label = "" if row is None else f"Selected step {row + 1} · {steps[row]['pose']}"
+    return json.dumps(document, indent=2), row, label
 
 
 def sequence_file(name):
@@ -505,15 +595,13 @@ def load_sequence(name):
     return text
 
 
-def play_sequence(token, mode, source, text):
+def play_sequence(token, mode, source, speed, text):
     check_connection(token, mode)
     document = read_sequence(text)
     if not document["steps"]:
         raise gr.Error("Add at least one step.")
     bus = None
     if mode == "Real":
-        if teaching:
-            raise gr.Error("Hold the current pose to exit Teach before replaying.")
         if document.get("calibration_id") != robot.id:
             raise gr.Error("The sequence calibration ID must match the connected arm.")
         bus = robot.bus
@@ -523,6 +611,8 @@ def play_sequence(token, mode, source, text):
         poses = {name: sign * np.asarray(pose) + offset for name, pose in poses.items()}
     for step in document["steps"]:
         validate_target(poses[step["pose"]], real=mode == "Real")
+    if bus and teaching:
+        hold_current_pose()
 
     sequence_stop.clear()
     original = bus.sync_read("Torque_Limit", normalize=False) if bus else {}
@@ -540,8 +630,9 @@ def play_sequence(token, mode, source, text):
                 if bus.sync_read("Torque_Limit", normalize=False) != requested:
                     raise gr.Error("Could not verify the motor torque limits.")
             label = f"Step {index} · {step['pose']}"
-            moving = move_pose(source, poses[step["pose"]], float(step.get("move_s", 2)),
-                               sequence_stop, step.get("grip", False))
+            move_s = float(step.get("move_s", 2)) * 100 / speed
+            moving = move_pose(source, poses[step["pose"]], move_s, sequence_stop,
+                               step.get("grip", False))
             while True:
                 try:
                     preview, wrist = next(moving)
@@ -562,6 +653,11 @@ def play_sequence(token, mode, source, text):
                 raise gr.Error("Could not restore the previous motor torque limits.")
     status = "Sequence stopped" if sequence_stop.is_set() else "Sequence complete"
     yield gr.skip(), gr.skip(), status
+
+
+def play_sequence_file(token, mode, source, speed, name):
+    # Plays sequences/<name>.json directly, for example a sequence chosen by a classifier.
+    yield from play_sequence(token, mode, source, speed, load_sequence(name))
 
 
 def ports(selected):
@@ -1007,23 +1103,45 @@ with gr.Blocks(title="SO-101 Lab") as app:
                 alignment_buttons = [gr.Button(label) for label in
                                      ("Record A", "Record B", "Validate and save")]
             alignment_status = gr.Textbox(label="Alignment result", interactive=False)
-        preset_name = gr.Textbox(label="Preset name")
         with gr.Row():
-            torque_limits = [
-                gr.Number(label=f"{index} · {name} torque %", value=100,
-                          minimum=1, maximum=100, precision=0)
-                for index, name in enumerate(JOINT_LABELS, 1)
-            ]
-        grip_object = gr.Checkbox(label="Gripping an object · squeeze the gripper in this step")
-        capture_step = gr.Button("Capture pose and append step")
-        sequence_text = gr.Code(value=EMPTY_SEQUENCE, language="json", label="Sequence")
+            gripper_open = gr.Button("Open gripper")
+            gripper_close = gr.Button("Close gripper")
+            gripper_angle = gr.Slider(float(limits[-1][0]), float(limits[-1][1]), step=1, value=0,
+                                      label="Gripper (°)")
+        with gr.Row():
+            preset_name = gr.Textbox(label="Pose name", placeholder="Automatic: pose_1, pose_2, …")
+            capture_step = gr.Button("Capture pose and append step", variant="primary")
+        gr.Markdown("Grip is checked automatically when the closed gripper stops on an object. "
+                    "Edit Move, Hold, and Grip in the table. Select a row to move or delete it.")
+        steps_table = gr.Dataframe(
+            value=pd.DataFrame([], columns=STEP_HEADERS), headers=STEP_HEADERS,
+            datatype=["str", "number", "number", "bool"], type="array",
+            interactive=True, show_row_numbers=True, label="Steps")
+        selected_step = gr.State(None)
+        with gr.Row():
+            selected_label = gr.Markdown()
+            step_up = gr.Button("Move up")
+            step_down = gr.Button("Move down")
+            step_delete = gr.Button("Delete step", variant="stop")
         with gr.Row():
             sequence_name = gr.Dropdown(choices=sequence_names(), allow_custom_value=True,
                                         label="Sequence file name")
             save_steps = gr.Button("Save")
             load_steps = gr.Button("Load")
-            play_steps = gr.Button("Play on connected target", variant="primary")
+        with gr.Row():
+            playback_speed = gr.Slider(10, 100, value=100, step=5, label="Playback speed (%)")
+            play_steps = gr.Button("Play steps above", variant="primary")
+            play_file = gr.Button("Play saved file by name")
             stop_steps = gr.Button("Stop sequence")
+        with gr.Accordion("Advanced: torque limits for new steps", open=False):
+            with gr.Row():
+                torque_limits = [
+                    gr.Number(label=f"{index} · {name} torque %", value=100,
+                              minimum=1, maximum=100, precision=0)
+                    for index, name in enumerate(JOINT_LABELS, 1)
+                ]
+        with gr.Accordion("Advanced: sequence JSON", open=False):
+            sequence_text = gr.Code(value=EMPTY_SEQUENCE, language="json", label="Sequence")
 
     wrist = gr.Image(label="Wrist snapshot", type="pil", interactive=False)
     snap = gr.Button("Capture wrist image")
@@ -1039,17 +1157,32 @@ with gr.Blocks(title="SO-101 Lab") as app:
     queue = dict(concurrency_id="arm", concurrency_limit=1)
     pull.click(update_repository, discard_changes, [update_status, discard_changes],
                api_visibility="private", **queue)
-    teach_on.click(partial(teach, enabled=True), [token, mode], sequence_status, **queue)
-    teach_off.click(partial(teach, enabled=False), [token, mode], sequence_status, **queue)
+    teach_on.click(partial(teach, enabled=True), [token, mode], [sequence_status, gripper_angle], **queue)
+    teach_off.click(partial(teach, enabled=False), [token, mode], [sequence_status, gripper_angle], **queue)
     for stage, button in zip(("A", "B", "validate"), alignment_buttons):
         button.click(partial(align_pose, stage), [token, mode, alignment_samples, *sliders],
                      [alignment_samples, alignment_status], **queue)
-    capture_step.click(capture_preset, [token, mode, preset_name, sequence_text, grip_object, *torque_limits],
-                       sequence_text, **queue)
+    gripper_open.click(partial(command_gripper, angle=float(limits[-1][1])), [token, mode],
+                       gripper_angle, **queue)
+    gripper_close.click(partial(command_gripper, angle=float(limits[-1][0])), [token, mode],
+                        gripper_angle, **queue)
+    gripper_angle.release(command_gripper, [token, mode, gripper_angle], gripper_angle, **queue)
+    capture_step.click(capture_preset, [token, mode, preset_name, sequence_text, *torque_limits],
+                       [sequence_text, preset_name], **queue)
+    sequence_text.change(step_table, sequence_text, steps_table, show_progress="hidden")
+    steps_table.input(edit_steps, [steps_table, sequence_text], [sequence_text, steps_table],
+                      trigger_mode="always_last", show_progress="hidden")
+    steps_table.select(select_step, sequence_text, [selected_step, selected_label])
+    for change, button in (("up", step_up), ("down", step_down), ("delete", step_delete)):
+        button.click(partial(rearrange_step, change), [sequence_text, selected_step],
+                     [sequence_text, selected_step, selected_label])
     save_steps.click(save_sequence, [sequence_name, sequence_text], [sequence_name, sequence_status], **queue)
     load_steps.click(load_sequence, sequence_name, sequence_text, **queue)
-    play_steps.click(play_sequence, [token, mode, camera_source, sequence_text],
+    play_steps.click(play_sequence, [token, mode, camera_source, playback_speed, sequence_text],
                      [preview, live_wrist, sequence_status], show_progress="hidden", **queue)
+    play_file.click(play_sequence_file, [token, mode, camera_source, playback_speed, sequence_name],
+                    [preview, live_wrist, sequence_status], show_progress="hidden",
+                    api_name="play_sequence_file", **queue)
     stop_steps.click(sequence_stop.set, queue=False)
     real_timer = gr.Timer(0.25, active=False)
     outputs = [token, status, *sliders, preview, wrist, result]
@@ -1119,7 +1252,7 @@ with gr.Blocks(title="SO-101 Lab") as app:
           trigger_mode="always_last", show_progress="hidden", **queue)
     stop.click(clear_connection, outputs=[*outputs, real_timer], **queue)
     mode.input(select_target, mode, outputs=[*outputs, real_timer], **queue)
-    apply.click(apply_pose, [token, mode, camera_source, *sliders],
+    apply.click(apply_pose, [token, mode, camera_source, playback_speed, *sliders],
                 [preview, live_wrist], show_progress="hidden", show_progress_on=[], **queue)
     real_timer.tick(refresh_real_pose, [token, mode, camera_source, *sliders],
                     [preview, live_wrist, real_timer], show_progress="hidden", **queue)
