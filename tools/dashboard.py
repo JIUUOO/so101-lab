@@ -1066,6 +1066,10 @@ PREVIEW_CSS = """
 #simulation-preview [data-testid="status-tracker"]:not(:has(.error, .validation-error)) {
     display: none;
 }
+/* Mark the main workflow sections with the primary button color. */
+.workflow-section {
+    border: 2px solid var(--color-accent) !important;
+}
 """
 
 mujoco.mj_forward(model, data)
@@ -1147,7 +1151,7 @@ with gr.Blocks(title="SO-101 Lab") as app:
                 refresh_cameras = gr.Button("Refresh cameras")
             live_wrist = gr.Image(label="Live wrist camera", interactive=False, streaming=True)
     camera_timer = gr.Timer(0.1, active=False)
-    with gr.Accordion("Teach and replay", open=False):
+    with gr.Accordion("Teach and replay", open=False, elem_classes="workflow-section"):
         with gr.Row():
             teach_on = gr.Button("Teach · release torque")
             teach_off = gr.Button("Hold current pose")
@@ -1201,7 +1205,7 @@ with gr.Blocks(title="SO-101 Lab") as app:
         with gr.Accordion("Advanced: sequence JSON", open=False):
             sequence_text = gr.Code(value=EMPTY_SEQUENCE, language="json", label="Sequence")
 
-    with gr.Accordion("AI sorting", open=False):
+    with gr.Accordion("AI sorting", open=False, elem_classes="workflow-section"):
         gr.Markdown("Gemini looks at the wrist camera and picks the saved sequence whose file name fits "
                     "the object, then the arm plays it. Name each sequence after its object or bin, "
                     "for example `plastic` and `paper`. If no name fits, the arm stays still.")
