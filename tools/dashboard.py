@@ -264,6 +264,9 @@ def drive_real(path, samples, stop, move_s):
     # Serial commands run independently of OpenGL rendering and browser delivery.
     target = np.rad2deg(path[-1])
     started = time.monotonic()
+    next_log_s = 0.0
+    elbow = NAMES.index("elbow_flex")
+    elbow_key = "elbow_flex.pos"
     while not stop.is_set():
         elapsed = time.monotonic() - started
         progress = min(elapsed / move_s, 1)
@@ -272,8 +275,20 @@ def drive_real(path, samples, stop, move_s):
         command = sign * (command - offset)
         command[-1] = np.interp(command[-1], limits[-1], [0, 100])
         action = dict(zip((name + ".pos" for name in NAMES), command.tolist()))
-        robot.send_action(action)
+        sent = robot.send_action(action)
         observed = measured_pose()
+        if elapsed >= next_log_s or (progress == 1 and np.max(np.abs(observed - target)) < 3):
+            # Convert the measured elbow back to the same coordinates as send_action.
+            measured_deg = sign[elbow] * (observed[elbow] - offset[elbow])
+            requested_deg = action[elbow_key]
+            sent_deg = sent[elbow_key]
+            print(
+                f"Elbow {elapsed:.2f}s | requested {requested_deg:+.2f}° | "
+                f"sent {sent_deg:+.2f}° | measured {measured_deg:+.2f}° | "
+                f"clipped {requested_deg - sent_deg:+.2f}°",
+                flush=True,
+            )
+            next_log_s = elapsed + 0.25
         samples.put(np.deg2rad(observed))
         if progress == 1 and np.max(np.abs(observed - target)) < 3:
             return
