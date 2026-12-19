@@ -75,8 +75,10 @@ The key is stored locally in `.env`, which Git ignores.
 ## Teach and replay
 
 1. Connect in **Real**, support the arm, then open **Teach and replay** and release torque. Move the arm by hand.
-2. Name the preset, set the six motor torque percentages, and click **Capture pose and append step**. The JSON editor shows the measured angles and the new step.
-3. Edit the step order, `move_s`, `hold_s`, and `torque_pct` as needed. Use **Save** or **Load** to work with JSON files under `sequences/`.
+2. Name the preset, set the six motor torque percentages, and click **Capture pose and append step**. Check **Gripping an object** first when the jaws hold an object in this pose, including the steps that carry it. The JSON editor shows the measured angles and the new step.
+3. Edit the step order, `move_s`, `hold_s`, `grip`, and `torque_pct` as needed. Use **Save** or **Load** to work with JSON files under `sequences/`.
 4. Preview a sequence with **Play on connected target** in Sim. In Real, use **Hold current pose** to exit Teach before replaying. Real playback requires the calibration ID recorded in the file.
+
+Each step ends when every joint is within 2° of its target, when the arm stops moving (for example, when the gripper closes on an object), or 2 seconds after the planned move. The sequence status shows any joint that stopped short. In a `grip` step the gripper is commanded past the taught angle so it squeezes the object.
 
 Torque percentages act as per-motor limits during Real playback and respect the arm's existing limits. The previous limits are restored after playback. **Stop sequence** stops sending new motion targets and leaves torque enabled. Sim previews the path without modeling torque.

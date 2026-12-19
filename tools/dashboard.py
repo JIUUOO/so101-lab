@@ -9,6 +9,7 @@ import os
 import signal
 import subprocess
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from io import BytesIO
@@ -59,6 +60,15 @@ SEQUENCE_DIR = ROOT / "sequences"
 # LeRobot writes P=16 to every motor. The factory default of 32 reduces gravity sag on the
 # joints that carry the arm without making the wrist jitter.
 HOLDING_P_COEFFICIENT = {"shoulder_lift": 32, "elbow_flex": 32}
+# A step is complete when every joint is within tolerance, when the arm stops moving
+# (for example, the gripper closes on an object), or when the settle time runs out.
+ARRIVAL_TOLERANCE_DEG = 2.0
+STALL_WINDOW_S = 0.3
+STALL_DEG = 0.5
+SETTLE_TIMEOUT_S = 2.0
+# A taught grasp records the angle where the jaws touch the object, which holds it with no
+# force. Steps marked "grip" command the gripper past that angle so it squeezes.
+GRIPPER_SQUEEZE_DEG = 8.0
 EMPTY_SEQUENCE = json.dumps({"calibration_id": None, "poses": {}, "steps": []}, indent=2)
 
 
@@ -274,48 +284,60 @@ def refresh_real_pose(token, mode, source, *angles):
     return preview_target(*angles), wrist_frame, gr.skip()
 
 
-def drive_real(path, samples, stop, move_s):
+def drive_real(path, samples, stop, move_s, squeeze_deg):
     # Serial commands run independently of OpenGL rendering and browser delivery.
     target = np.rad2deg(path[-1])
     started = time.monotonic()
-    next_log_s = 0.0
-    elbow = NAMES.index("elbow_flex")
-    elbow_key = "elbow_flex.pos"
+    settling = deque()
+
+    def send(goal):
+        goal = goal.copy()
+        goal[-1] = max(goal[-1] - squeeze_deg, limits[-1][0])
+        command = sign * (goal - offset)
+        command[-1] = np.interp(command[-1], limits[-1], [0, 100])
+        robot.send_action(dict(zip((name + ".pos" for name in NAMES), command.tolist())))
+
     while not stop.is_set():
         elapsed = time.monotonic() - started
         progress = min(elapsed / move_s, 1)
         blend = 3 * progress**2 - 2 * progress**3
-        command = np.rad2deg(path[0] + (path[-1] - path[0]) * blend)
-        command = sign * (command - offset)
-        command[-1] = np.interp(command[-1], limits[-1], [0, 100])
-        action = dict(zip((name + ".pos" for name in NAMES), command.tolist()))
-        sent = robot.send_action(action)
+        send(np.rad2deg(path[0] + (path[-1] - path[0]) * blend))
         observed = measured_pose()
-        if elapsed >= next_log_s or (progress == 1 and np.max(np.abs(observed - target)) < 3):
-            # Convert the measured elbow back to the same coordinates as send_action.
-            measured_deg = sign[elbow] * (observed[elbow] - offset[elbow])
-            requested_deg = action[elbow_key]
-            sent_deg = sent[elbow_key]
-            print(
-                f"Elbow {elapsed:.2f}s | requested {requested_deg:+.2f}° | "
-                f"sent {sent_deg:+.2f}° | measured {measured_deg:+.2f}° | "
-                f"clipped {requested_deg - sent_deg:+.2f}°",
-                flush=True,
-            )
-            next_log_s = elapsed + 0.25
         samples.put(np.deg2rad(observed))
-        if progress == 1 and np.max(np.abs(observed - target)) < 3:
-            return
-        if elapsed >= move_s + 10:
-            raise gr.Error("The arm did not reach the requested pose.")
+        if progress == 1:
+            error = observed - target
+            if squeeze_deg:
+                # A gripping step only needs the jaws to close at least to the taught angle.
+                error[-1] = max(error[-1], 0)
+            settling.append((elapsed, observed))
+            while settling[0][0] < elapsed - STALL_WINDOW_S:
+                settling.popleft()
+            recent = np.array([pose for _, pose in settling])
+            if np.all(np.abs(error) <= ARRIVAL_TOLERANCE_DEG):
+                return "reached", error
+            if elapsed - move_s >= STALL_WINDOW_S and np.ptp(recent, axis=0).max() < STALL_DEG:
+                return "settled", error
+            if elapsed - move_s >= SETTLE_TIMEOUT_S:
+                return "timed out", error
         stop.wait(max(0, started + elapsed + 1 / 30 - time.monotonic()))
+    return "stopped", None
+
+
+def describe_arrival(status, error):
+    if status in ("reached", "stopped"):
+        return status
+    missed = [f"{label} {value:+.1f}°" for label, value in zip(JOINT_LABELS, error)
+              if abs(value) > ARRIVAL_TOLERANCE_DEG]
+    return f"{status} ({', '.join(missed)})"
 
 
 def apply_pose(token, mode, source, *angles):
     check_connection(token, mode)
     if teaching:
         raise gr.Error("Hold the current pose to exit Teach before moving.")
-    yield from move_pose(source, angles)
+    status, error = yield from move_pose(source, angles)
+    if status not in ("reached", "stopped"):
+        gr.Warning("Pose " + describe_arrival(status, error))
 
 
 def validate_target(angles, real=False):
@@ -334,7 +356,7 @@ def validate_target(angles, real=False):
             raise gr.Error(f"{name}: {angle:.2f}° is outside the {mode} range ({low:.2f}° to {high:.2f}°).")
 
 
-def move_pose(source, angles, move_s=2, stop=None):
+def move_pose(source, angles, move_s=2, stop=None, grip=False):
     stop = Event() if stop is None else stop
     angles = np.asarray(angles, dtype=float)
     validate_target(angles, real=robot is not None)
@@ -354,17 +376,18 @@ def move_pose(source, angles, move_s=2, stop=None):
         started = time.monotonic()
         for index, pose in enumerate(path[1:], start=1):
             if stop.wait(max(0, started + index * move_s / (len(path) - 1) - time.monotonic())):
-                return
+                return "stopped", None
             set_pose(state, pose)
             trail.append(state.site("gripperframe").xpos.copy())
             yield frame()
-        return
+        return "reached", np.zeros(len(NAMES))
 
     samples = SimpleQueue()
     # Keep a local stop flag so closing a step does not cancel the whole sequence.
     worker_stop = Event()
     with ThreadPoolExecutor(max_workers=1) as executor:
-        move = executor.submit(drive_real, path, samples, worker_stop, move_s)
+        move = executor.submit(drive_real, path, samples, worker_stop, move_s,
+                               GRIPPER_SQUEEZE_DEG if grip else 0.0)
         try:
             while not move.done() or not samples.empty():
                 if stop.is_set():
@@ -381,7 +404,7 @@ def move_pose(source, angles, move_s=2, stop=None):
                 if received:
                     yield frame()
                 time.sleep(1 / 12)
-            move.result()
+            return move.result()
         finally:
             worker_stop.set()
 
@@ -427,12 +450,14 @@ def read_sequence(text):
                 raise ValueError("Move time must be between 0.1 and 60 seconds.")
             if not 0 <= float(step.get("hold_s", 0)) <= 60:
                 raise ValueError("Hold time must be between 0 and 60 seconds.")
+            if not isinstance(step.get("grip", False), bool):
+                raise ValueError("grip must be true or false.")
     except (ValueError, TypeError, KeyError, AttributeError) as error:
         raise gr.Error(f"Invalid sequence: {error}") from error
     return document
 
 
-def capture_preset(token, mode, name, text, *torque):
+def capture_preset(token, mode, name, text, grip, *torque):
     check_connection(token, mode)
     name = name.strip()
     document = read_sequence(text)
@@ -444,7 +469,8 @@ def capture_preset(token, mode, name, text, *torque):
         document["calibration_id"] = robot.id
     angles = encoder_pose() if mode == "Real" else np.rad2deg(data.qpos[indices])
     document["poses"][name] = angles.round(2).tolist()
-    document["steps"].append({"pose": name, "move_s": 2, "hold_s": 0, "torque_pct": list(torque)})
+    document["steps"].append({"pose": name, "move_s": 2, "hold_s": 0, "grip": grip,
+                              "torque_pct": list(torque)})
     result = json.dumps(document, indent=2)
     read_sequence(result)
     return result
@@ -513,9 +539,20 @@ def play_sequence(token, mode, source, text):
                 bus.sync_write("Torque_Limit", requested, normalize=False)
                 if bus.sync_read("Torque_Limit", normalize=False) != requested:
                     raise gr.Error("Could not verify the motor torque limits.")
-            for preview, wrist in move_pose(source, poses[step["pose"]],
-                                            float(step.get("move_s", 2)), sequence_stop):
-                yield preview, wrist, f"Step {index} · {step['pose']}"
+            label = f"Step {index} · {step['pose']}"
+            moving = move_pose(source, poses[step["pose"]], float(step.get("move_s", 2)),
+                               sequence_stop, step.get("grip", False))
+            while True:
+                try:
+                    preview, wrist = next(moving)
+                except StopIteration as finished:
+                    status, error = finished.value
+                    break
+                yield preview, wrist, label
+            if status == "stopped":
+                break
+            print(f"{label}: {describe_arrival(status, error)}", flush=True)
+            yield gr.skip(), gr.skip(), f"{label} · {describe_arrival(status, error)}"
             if sequence_stop.wait(float(step.get("hold_s", 0))):
                 break
     finally:
@@ -977,6 +1014,7 @@ with gr.Blocks(title="SO-101 Lab") as app:
                           minimum=1, maximum=100, precision=0)
                 for index, name in enumerate(JOINT_LABELS, 1)
             ]
+        grip_object = gr.Checkbox(label="Gripping an object · squeeze the gripper in this step")
         capture_step = gr.Button("Capture pose and append step")
         sequence_text = gr.Code(value=EMPTY_SEQUENCE, language="json", label="Sequence")
         with gr.Row():
@@ -1006,7 +1044,7 @@ with gr.Blocks(title="SO-101 Lab") as app:
     for stage, button in zip(("A", "B", "validate"), alignment_buttons):
         button.click(partial(align_pose, stage), [token, mode, alignment_samples, *sliders],
                      [alignment_samples, alignment_status], **queue)
-    capture_step.click(capture_preset, [token, mode, preset_name, sequence_text, *torque_limits],
+    capture_step.click(capture_preset, [token, mode, preset_name, sequence_text, grip_object, *torque_limits],
                        sequence_text, **queue)
     save_steps.click(save_sequence, [sequence_name, sequence_text], [sequence_name, sequence_status], **queue)
     load_steps.click(load_sequence, sequence_name, sequence_text, **queue)
