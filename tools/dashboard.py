@@ -56,6 +56,9 @@ env_lock = Lock()
 sequence_stop = Event()
 teaching = False
 SEQUENCE_DIR = ROOT / "sequences"
+# LeRobot writes P=16 to every motor. The factory default of 32 reduces gravity sag on the
+# joints that carry the arm without making the wrist jitter.
+HOLDING_P_COEFFICIENT = {"shoulder_lift": 32, "elbow_flex": 32}
 EMPTY_SEQUENCE = json.dumps({"calibration_id": None, "poses": {}, "steps": []}, indent=2)
 
 
@@ -205,12 +208,13 @@ def connect(mode, port, robot_id, source="Sim", *requested_angles):
         from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
         robot = SO101Follower(SO101FollowerConfig(
-            port=port, id=robot_id, use_degrees=True, max_relative_target=3.0,
+            port=port, id=robot_id, use_degrees=True,
             calibration_dir=CALIBRATION_DIR if robot_id == "oscar" else None))
         try:
             robot.connect(calibrate=False)
             if not robot.is_calibrated:
                 raise gr.Error("Calibrate this arm with LeRobot first.")
+            set_holding_gains()
             sign[:] = 1
             offset[:] = 0
             path = alignment_file()
@@ -230,6 +234,16 @@ def connect(mode, port, robot_id, source="Sim", *requested_angles):
     connection = uuid4().hex
     wrist_frame = render("wrist_cam") if source == "Sim" else gr.skip()
     return connection, mode, *angles, preview, None, "", wrist_frame, gr.update(active=mode == "Real")
+
+
+def set_holding_gains():
+    motors = list(HOLDING_P_COEFFICIENT)
+    with robot.bus.torque_disabled(motors):
+        for name, gain in HOLDING_P_COEFFICIENT.items():
+            robot.bus.write("P_Coefficient", name, gain)
+        # Hold the present position when torque returns instead of a stale goal.
+        positions = robot.bus.sync_read("Present_Position", motors, normalize=False)
+        robot.bus.sync_write("Goal_Position", positions, normalize=False)
 
 
 def check_connection(token, mode):
