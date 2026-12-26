@@ -29,6 +29,8 @@ from google import genai
 from google.genai import types
 from serial.tools import list_ports
 
+import experiment
+
 ROOT = Path(__file__).resolve().parents[1]
 ENV_FILE = ROOT / ".env"
 CALIBRATION_DIR = ROOT / "calibration"
@@ -1360,6 +1362,10 @@ with gr.Blocks(title="SO-101 Lab") as app:
     save_key.click(save_gemini_key, gemini_key, [gemini_key, key_status],
                    api_visibility="private")
     run.click(analyze, [wrist, prompt], result)
+
+# Experiments live on their own page so the dashboard stays unchanged.
+with app.route("Experiment", "/experiment"):
+    experiment.build_page()
 
 if __name__ == "__main__":
     app.launch(server_name="127.0.0.1", share=False, show_error=True, css=PREVIEW_CSS)

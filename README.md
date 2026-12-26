@@ -60,6 +60,19 @@ Target, serial port, calibration ID, camera, joint angles, and prompt are saved 
 
 Gemini chooses by file name and can only answer a saved sequence name or `unknown`. An `unknown` answer leaves the arm still, so keep unrelated test sequences out of `sequences/` or give them names that match no object. **Playback speed (%)** under **Teach and replay** also applies here. Sorting needs a saved Gemini API key.
 
+## Experiment page
+
+Click **Experiment** in the top bar, or open `/experiment`. Experiment 1 measures how accurately Gemini places the gripper tip with joint angles alone. Gemini receives a target point and answers with five joint angles. MuJoCo computes where the tip lands, so the arm does not move.
+
+| Condition | Gemini receives |
+|---|---|
+| 1 · Joint names only | Joint names, limits, and the coordinate frame |
+| 2 · Raw robot file | Condition 1 plus `so101.xml` |
+| 3 · Kinematics table | Condition 1 plus joint axes, axis positions, and link lengths taken from `so101.xml` |
+| 4 · Kinematics table + feedback | Condition 3, then where each answer landed, for the chosen number of rounds |
+
+Targets are random reachable points from a fixed seed, or the poses saved in `sequences/`. Code execution is off. Angles outside the joint limits are clamped before scoring, and a pose counts as a collision when a part sinks 2 mm into the table or the arm. Each answer is appended to `results/exp1-<time>.csv` with the target, angles, reached point, error in cm, response time, and thinking tokens. Git ignores `results/`. Experiments need a saved Gemini API key.
+
 ## Gemini key (optional)
 
 1. Open **Gemini settings**, enter your API key, and click **Save API key**.

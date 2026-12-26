@@ -10,3 +10,6 @@ __pycache__/
 
 # Local sim-to-real alignment profiles
 /alignments/
+
+# Experiment results
+/results/
