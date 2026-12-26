@@ -16,6 +16,7 @@ from io import BytesIO
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Lock
+from types import SimpleNamespace
 from uuid import uuid4
 
 import cv2
@@ -1363,9 +1364,39 @@ with gr.Blocks(title="SO-101 Lab") as app:
                    api_visibility="private")
     run.click(analyze, [wrist, prompt], result)
 
-# Experiments live on their own page so the dashboard stays unchanged.
+
+
+def experiment_session():
+    if connection is None:
+        raise gr.Error("Connect Sim or Real on the Home page first.")
+    return connection, "Real" if robot is not None else "Sim"
+
+
+def current_angles():
+    if robot is None:
+        return np.rad2deg(data.qpos[indices])
+    angles = measured_pose()
+    set_pose(real_data, np.deg2rad(angles))
+    return angles
+
+
+def mirrored_angles():
+    # The MuJoCo mirror follows every move, so reading it never touches the serial bus.
+    return np.rad2deg(pose_data().qpos[indices])
+
+
+def end_teaching():
+    if teaching:
+        hold_current_pose()
+
+
+# Experiments live on their own page and reuse this connection, camera, and motion code.
 with app.route("Experiment", "/experiment"):
-    experiment.build_page()
+    experiment.build_page(SimpleNamespace(
+        session=experiment_session, angles=current_angles, mirror=mirrored_angles,
+        hold=end_teaching,
+        camera=lambda: saved_settings().get("SO101_CAMERA") or "Sim", capture=capture,
+        play=play_sequence_file, move=move_pose, stop=sequence_stop, init_pose=INIT_POSE_DEG))
 
 if __name__ == "__main__":
     app.launch(server_name="127.0.0.1", share=False, show_error=True, css=PREVIEW_CSS)

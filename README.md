@@ -62,16 +62,20 @@ Gemini chooses by file name and can only answer a saved sequence name or `unknow
 
 ## Experiment page
 
-Click **Experiment** in the top bar, or open `/experiment`. Experiment 1 measures how accurately Gemini places the gripper tip with joint angles alone. Gemini receives a target point and answers with five joint angles. MuJoCo computes where the tip lands, so the arm does not move.
+Click **Experiment** in the top bar, or open `/experiment`. Each group gives Gemini more control over the same sorting task.
 
-| Condition | Gemini receives |
-|---|---|
-| 1 · Joint names only | Joint names, limits, and the coordinate frame |
-| 2 · Raw robot file | Condition 1 plus `so101.xml` |
-| 3 · Kinematics table | Condition 1 plus joint axes, axis positions, and link lengths taken from `so101.xml` |
-| 4 · Kinematics table + feedback | Condition 3, then where each answer landed, for the chosen number of rounds |
+- **A**: Gemini judges the waste type, then the sequence with that name plays, such as `plastic` or `paper`.
+- **B**: Gemini judges the type and chooses among sequences named `<type>_<placement>`, such as `plastic_upright` or `plastic_lying`.
+- **C**: Gemini judges the type and sets all six angles, one step at a time, from the wrist image. A safety layer clamps angles to the joint limits, shortens each move to **Largest move per step**, and refuses poses that would hit the table or the arm. The trial ends when Gemini reports done or at **Step limit**.
 
-Targets are random reachable points from a fixed seed, or the poses saved in `sequences/`. Code execution is off. Angles outside the joint limits are clamped before scoring, and a pose counts as a collision when a part sinks 2 mm into the table or the arm. Each answer is appended to `results/exp1-<time>.csv` with the target, angles, reached point, error in cm, response time, and thinking tokens. Git ignores `results/`. Experiments need a saved Gemini API key.
+1. Connect Sim or Real and choose the wrist camera on the Home page.
+2. Choose a Gemini model, its effort, and the group.
+3. Under **Waste types and where each goes**, write one type per line with its place in parentheses, for example `plastic (the box labeled plastic)`. Group C hears these places in words.
+4. Choose an optional look pose that plays first, then click **Run trial**.
+
+Open **Prompt for Gemini** to edit the whole text Gemini reads for each group, for example to add or remove the robot description and kinematics table for Group C. Words in braces such as `{options}`, `{places}`, `{current_angles}`, and `{history}` are filled in each time, and the box lists them. Edits are saved in `results/prompts.json`, and **Reset prompts to default** restores the defaults. **Last message sent to Gemini** shows the filled-in message.
+
+The model list has only models with a Gemini API free tier, and **Effort** offers the thinking levels each model accepts. **Start recording** and **Stop recording** save `results/recordings/<time>.mp4` from the wrist camera and a CSV of the six joint angles at about 10 Hz, labeled with the group and trial status. Recording runs independently of trials. Git ignores `results/`.
 
 ## Gemini key (optional)
 
